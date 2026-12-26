@@ -291,9 +291,18 @@ kind: ConfigMap
 metadata: { name: frontend, namespace: demo }
 data:
   default.conf: |
+    # sw8 的第 8 段是“上一跳访问的地址”。原样透传的话，后端 agent 会告诉 OAP 前端的地址就是 order-service，
+    # 拓扑图里前端的请求便全算到它头上。所以换成真正的上游地址，值是 base64("order-service:8081")
+    map $http_sw8 $sw8_upstream {
+      default "";
+      "~^(?<sw8_head>([^-]+-){7})[^-]+$" "${sw8_head}b3JkZXItc2VydmljZTo4MDgx";
+    }
     server {
       listen 80;
-      location /api/ { proxy_pass http://order-service:8081; }
+      location /api/ {
+        proxy_pass http://order-service:8081;
+        proxy_set_header sw8 $sw8_upstream;
+      }
       # 原样回显收到的追踪头，用来验证伪造的头有没有穿透入口
       location /echo {
         default_type text/plain;

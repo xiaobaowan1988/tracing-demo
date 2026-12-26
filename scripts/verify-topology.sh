@@ -17,11 +17,13 @@ done
 kubectl apply -f "$DIR/deploy/topology-ingress.yaml" >/dev/null
 for s in user-service pay-service; do kubectl -n demo rollout status deploy/$s --timeout=120s >/dev/null; done
 
-# frontend 访问 /，它的 /api/ 会再转给 order-service，混在一起没法对账
+# frontend 访问 /，不经过 order-service，两者的请求数才能分开对账
 hit() { local path=/api/orders/1; [ "$1" = web ] && path=/; seq "$2" | xargs -P4 -I{} curl -s --noproxy '*' -m 10 -o /dev/null -w '%{http_code}\n' --resolve "$1.topo.example.com:80:$IP" "http://$1.topo.example.com$path" | grep -c '^200' || true; }
 HOSTS="order user pay web"
 # 等路由生效，并让 OAP 先学到各服务的地址映射
 for h in $HOSTS; do for _ in $(seq 60); do [ "$(hit $h 1)" = 1 ] && break; sleep 1; done; done
+# 让 frontend 转发一次 /api/：它若原样透传 sw8，OAP 会把它的地址当成 order-service，后面的对账就能发现
+curl -s --noproxy '*' -m 10 -o /dev/null --resolve "web.topo.example.com:80:$IP" http://web.topo.example.com/api/orders/1
 sleep 20
 # 对齐到新的一分钟，避免把预热流量算进来
 sleep $((61 - 10#$(date +%S)))

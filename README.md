@@ -46,7 +46,7 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn install 和 mvn 
 ## 用 apm-demo 的完整业务验收
 
 部署的是 apm-demo 的全部服务（3 节点撮合集群、策略引擎、策略网关），Java 服务用它自研的 agent 插件 `value-log-plugin`，
-两个引擎由 `trace-tailer` 旁路生成 span。apm-demo 本身没有改动。
+两个引擎由 `trace-tailer` 旁路生成 span。
 
 ```bash
 ./scripts/verify-apm.py browser    # 或 apisix
@@ -84,9 +84,22 @@ demo-web → apisix-public → order-service → matching-engine
 
 （第一列那次 frontend 的请求走的是 `/api/`，服务端侧 order-service 相应为 50；修正后的测试改为访问 `/`。）
 
-**没有 agent 的反向代理会被并入它后面的服务。** 情况 B 的前端 Nginx 原样透传 `sw8`，只要转发过 API 请求，
-OAP 就把“前端”这个地址当成 `order-service`，之后静态页面的请求也算进去（实测 order-service 客户端侧变成 50）。
-要避免，就让入口把 `/api/` 直接转给后端（情况 A），或者给前端 Nginx 也接入追踪。
+**没有 agent 的反向代理必须改写 `sw8` 的最后一段。** 这一段是“上一跳访问的地址”。情况 B 的前端 Nginx 若原样透传，
+后端 agent 会告诉 OAP“前端的地址就是 `order-service`”，只要转发过一次 API 请求，之后前端的静态页面请求也全算到它头上
+（实测客户端侧由 10 变成 50）。在 Nginx 里用 `map` 换成真正的上游地址即可，不需要装 agent，链路也不会断：
+
+```nginx
+map $http_sw8 $sw8_upstream {
+  default "";
+  "~^(?<sw8_head>([^-]+-){7})[^-]+$" "${sw8_head}b3JkZXItc2VydmljZTo4MDgx";   # base64("order-service:8081")
+}
+```
+
+再在对应的 `location` 里加 `proxy_set_header sw8 $sw8_upstream;`，完整配置见 `deploy/demo.yaml`。注意：
+
+- 每个上游要用各自的地址，转发到多个后端时要写多个 `map`。
+- **已经记错的地址不会马上恢复**，重启 OAP 也没用。要尽快恢复，就给对应的 Ingress 换个名字，让 APISIX 生成新地址。
+- 前端 Nginx 自己不产生 span，trace 里看不到它这一跳。需要的话只能给它接入追踪。
 
 ## 前端全链路追踪
 

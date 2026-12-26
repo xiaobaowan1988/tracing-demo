@@ -1,7 +1,7 @@
 # 拓扑验证用：每个域名对应一个后端
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: { name: topology-apisix, namespace: demo }
+metadata: { name: topology, namespace: demo }
 spec:
   ingressClassName: apisix
   rules:
