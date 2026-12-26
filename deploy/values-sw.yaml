@@ -1,0 +1,60 @@
+# 必须配合 chart 4.11.x（controller v1.11.x）：v1.12.0 起插件机制已被删除，plugins 配置会被静默忽略
+controller:
+  ingressClassResource:
+    name: nginx-sw-test
+    enabled: true
+    controllerValue: "k8s.io/ingress-nginx-sw-test"
+  ingressClass: nginx-sw-test
+
+  service:
+    type: NodePort
+
+  extraVolumes:
+    - name: sw-lua-plugin
+      emptyDir: {}
+  extraInitContainers:
+    - name: init-skywalking-lua
+      image: demo/ingress-sw-lua:v1      # 换成自己的 Registry 地址
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "cp -r /plugins/skywalking/. /target/"]
+      volumeMounts:
+        - name: sw-lua-plugin
+          mountPath: /target
+  extraVolumeMounts:
+    - name: sw-lua-plugin
+      mountPath: /etc/nginx/lua/plugins/skywalking
+      readOnly: true
+
+  # POD_NAME 由 chart 自带，不要重复声明
+  extraEnvs:
+    - name: SW_OAP_HTTP_URL
+      value: "http://skywalking-oap.skywalking.svc.cluster.local:12800"
+    - name: SW_SERVICE_NAME
+      value: "ingress-nginx-public"
+    - name: SW_TRUST_INCOMING_SW8
+      value: "false"
+    - name: SW_SAMPLE_RATE
+      value: "1.0"
+    - name: SW_EXPOSE_CORS
+      value: "true"
+
+  config:
+    plugins: "skywalking"
+    main-snippet: |
+      env POD_NAME;
+      env SW_OAP_HTTP_URL;
+      env SW_SERVICE_NAME;
+      env SW_TRUST_INCOMING_SW8;
+      env SW_SAMPLE_RATE;
+      env SW_EXPOSE_CORS;
+    # 不要加 resolver：1.11.x 的模板已按 resolv.conf 生成，重复会让 nginx -t 报 duplicate、控制器起不来
+    http-snippet: |
+      lua_shared_dict tracing_buffer 100m;
+    # 默认转义把 " 写成 \x22，不是合法 JSON
+    log-format-escape-json: "true"
+    log-format-upstream: >-
+      {"ts":"$time_iso8601","req_id":"$req_id","trace_id":"$sent_http_x_trace_id",
+      "sw8":"$http_sw8","method":"$request_method","uri":"$uri",
+      "status":$status,"upstream":"$proxy_upstream_name",
+      "upstream_addr":"$upstream_addr","req_time":$request_time,
+      "upstream_time":"$upstream_response_time"}
