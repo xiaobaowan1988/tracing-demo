@@ -70,6 +70,7 @@ spec:
             - { name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT" }
             - { name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093" }
             - { name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0" }
           readinessProbe: { tcpSocket: { port: 9092 }, periodSeconds: 5 }
 ---
 apiVersion: v1
@@ -77,12 +78,14 @@ kind: Service
 metadata: { name: kafka, namespace: demo }
 spec: { selector: { app: kafka }, ports: [{ port: 9092 }] }
 ---
-# 单节点撮合引擎；Aeron 按对端地址通信，所以用 headless Service + StatefulSet
+# 3 节点撮合集群；Aeron 按对端地址通信，所以用 headless Service + StatefulSet。引擎不挂 agent
 apiVersion: apps/v1
 kind: StatefulSet
 metadata: { name: matching, namespace: demo }
 spec:
   serviceName: matching
+  replicas: 3
+  podManagementPolicy: Parallel      # 节点要互相能解析到才能选主，不能等前一个就绪
   selector: { matchLabels: { app: matching } }
   template:
     metadata: { labels: { app: matching } }
@@ -93,8 +96,8 @@ spec:
           image: demo/matching-engine:v1
           imagePullPolicy: Never
           env:
-            - { name: CLUSTER_NODE_ID, value: "0" }
-            - { name: CLUSTER_HOSTS, value: matching-0.matching.demo.svc.cluster.local }
+            - { name: CLUSTER_NODE_ID, valueFrom: { fieldRef: { fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']" } } }
+            - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
           volumeMounts: [{ name: shm, mountPath: /dev/shm }]
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 512Mi } }]
 ---
@@ -102,6 +105,20 @@ apiVersion: v1
 kind: Service
 metadata: { name: matching, namespace: demo }
 spec: { clusterIP: None, publishNotReadyAddresses: true, selector: { app: matching } }
+---
+# 与 apm-demo 的 tracing/docker-compose.yml 相同。会把 SQL、Redis、MongoDB 的参数写进 trace，生产上要关掉
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: java-agent, namespace: demo }
+data:
+  JAVA_TOOL_OPTIONS: "-javaagent:/skywalking/agent/skywalking-agent.jar"
+  SW_AGENT_COLLECTOR_BACKEND_SERVICES: "skywalking-oap.skywalking:11800"
+  SW_LOGGING_DIR: /tmp/skywalking-logs
+  SW_JDBC_TRACE_SQL_PARAMETERS: "true"
+  SW_PLUGIN_MONGODB_TRACE_PARAM: "true"
+  SW_PLUGIN_LETTUCE_TRACE_REDIS_PARAMETERS: "true"
+  SW_PLUGIN_VALUELOG_AERON_DECODER: com.example.apm.decoder.ProtocolDecoder
+  SW_PLUGIN_AERON_HANDOFF_CLASSES: "com.example.apm.common.ClusterGateway$Request"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -114,23 +131,21 @@ spec:
       enableServiceLinks: false
       initContainers:
         - name: agent
-          image: apache/skywalking-java-agent:9.8.0-java21
-          # Spring 6 的 MVC 插件默认不启用
-          command: [sh, -c, "cp -r /skywalking/agent/. /agent/ && cp /agent/optional-plugins/apm-springmvc-annotation-6.x-plugin-*.jar /agent/plugins/"]
+          image: demo/skywalking-agent:v1      # 官方 agent + apm-demo/tracing 的自研插件
+          imagePullPolicy: Never
+          command: [sh, -c, "cp -r /skywalking/agent/. /agent/"]
           volumeMounts: [{ name: agent, mountPath: /agent }]
       containers:
         - name: order-service
           image: demo/order-service:v1
           imagePullPolicy: Never
+          envFrom: [{ configMapRef: { name: java-agent } }]
           env:
-            - { name: JAVA_TOOL_OPTIONS, value: "-javaagent:/skywalking/agent/skywalking-agent.jar" }
             - { name: SW_AGENT_NAME, value: order-service }
-            - { name: SW_AGENT_COLLECTOR_BACKEND_SERVICES, value: "skywalking-oap.skywalking:11800" }
-            - { name: SW_LOGGING_DIR, value: /tmp/skywalking-logs }
             - { name: MYSQL_HOST, value: mysql }
             - { name: REDIS_HOST, value: redis }
             - { name: KAFKA_SERVERS, value: "kafka:9092" }
-            - { name: MATCHING_HOSTS, value: matching-0.matching.demo.svc.cluster.local }
+            - { name: MATCHING_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
             - { name: EGRESS_HOST, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
           readinessProbe: { tcpSocket: { port: 8081 }, periodSeconds: 5 }
           volumeMounts:
@@ -144,6 +159,132 @@ apiVersion: v1
 kind: Service
 metadata: { name: order-service, namespace: demo }
 spec: { selector: { app: order-service }, ports: [{ port: 8081 }] }
+---
+# ---------- 策略链路：消费成交，有信号时再向 order-service 下单 ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mongo, namespace: demo }
+spec:
+  selector: { matchLabels: { app: mongo } }
+  template:
+    metadata: { labels: { app: mongo } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - { name: mongo, image: "mongo:7.0", readinessProbe: { tcpSocket: { port: 27017 } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mongo, namespace: demo }
+spec: { selector: { app: mongo }, ports: [{ port: 27017 }] }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: strategy, namespace: demo }
+spec:
+  serviceName: strategy
+  selector: { matchLabels: { app: strategy } }
+  template:
+    metadata: { labels: { app: strategy } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: strategy
+          image: demo/strategy-engine:v1
+          imagePullPolicy: Never
+          env:
+            - { name: CLUSTER_NODE_ID, value: "0" }
+            - { name: CLUSTER_HOSTS, value: strategy-0.strategy.demo.svc.cluster.local }
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+      volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 512Mi } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: strategy, namespace: demo }
+spec: { clusterIP: None, publishNotReadyAddresses: true, selector: { app: strategy } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: strategy-gateway, namespace: demo }
+spec:
+  selector: { matchLabels: { app: strategy-gateway } }
+  template:
+    metadata: { labels: { app: strategy-gateway } }
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: agent
+          image: demo/skywalking-agent:v1      # 官方 agent + apm-demo/tracing 的自研插件
+          imagePullPolicy: Never
+          command: [sh, -c, "cp -r /skywalking/agent/. /agent/"]
+          volumeMounts: [{ name: agent, mountPath: /agent }]
+      containers:
+        - name: strategy-gateway
+          image: demo/strategy-gateway:v1
+          imagePullPolicy: Never
+          envFrom: [{ configMapRef: { name: java-agent } }]
+          env:
+            - { name: SW_AGENT_NAME, value: strategy-gateway }
+            - { name: REDIS_HOST, value: redis }
+            - { name: MONGO_HOST, value: mongo }
+            - { name: KAFKA_SERVERS, value: "kafka:9092" }
+            - { name: STRATEGY_HOSTS, value: strategy-0.strategy.demo.svc.cluster.local }
+            - { name: ORDER_SERVICE_URL, value: "http://order-service:8081" }
+            - { name: EGRESS_HOST, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
+          readinessProbe: { tcpSocket: { port: 8082 }, periodSeconds: 5 }
+          volumeMounts:
+            - { name: agent, mountPath: /skywalking/agent, readOnly: true }
+            - { name: shm, mountPath: /dev/shm }
+      volumes:
+        - { name: agent, emptyDir: {} }
+        - { name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }
+---
+# ---------- 旁路读取引擎的 Raft 日志并生成 span，每个集群一个 ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: matching-tailer, namespace: demo }
+spec:
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: matching-tailer } }
+  template:
+    metadata: { labels: { app: matching-tailer } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: tailer
+          image: demo/trace-tailer:v1
+          imagePullPolicy: Never
+          env:
+            - { name: TAILER_SERVICE, value: matching-engine }
+            - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
+            - { name: OAP_ADDRESS, value: "http://skywalking-oap.skywalking:12800" }
+            # 演示环境的数据总是一起清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
+            - { name: TAILER_START, value: earliest }
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+      volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: strategy-tailer, namespace: demo }
+spec:
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: strategy-tailer } }
+  template:
+    metadata: { labels: { app: strategy-tailer } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: tailer
+          image: demo/trace-tailer:v1
+          imagePullPolicy: Never
+          env:
+            - { name: TAILER_SERVICE, value: strategy-engine }
+            - { name: CLUSTER_HOSTS, value: "strategy-0.strategy.demo.svc.cluster.local" }
+            - { name: OAP_ADDRESS, value: "http://skywalking-oap.skywalking:12800" }
+            # 演示环境的数据总是一起清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
+            - { name: TAILER_START, value: earliest }
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+      volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
 ---
 apiVersion: v1
 kind: ConfigMap

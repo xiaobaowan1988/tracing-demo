@@ -47,10 +47,12 @@ check "全链路下单成交" "$(jq -r .status <<<"$body" 2>/dev/null)" FILLED
 echo "== 5.2 完整调用树"
 j=$(trace "$T1" 2)
 check "根 span 属于入口" "$(jq -r '.spans[]|select(.parentSpanId==-1 and (.refs|length)==0)|.serviceCode' <<<"$j" | sort -u | paste -sd,)" $ROOT
-check "Spring Boot 挂在入口之下" "$(jq -r '. as $d|.spans[]|select(.serviceCode=="order-service" and .type=="Entry")|.refs[0].parentSegmentId as $p|$d.spans[]|select(.segmentId==$p)|.serviceCode' <<<"$j" | sort -u)" $ROOT
-check "包含中间件 span" "$(jq -r '[.spans[]|select(.type=="Exit")|.layer]|unique|join(",")' <<<"$j")" "Cache,Database,Http,MQ"
+# 策略网关会在同一条 trace 里再下一单，所以只数直接挂在入口下的
+under_root() { jq -r --arg r $ROOT '. as $d|[.spans[]|select(.serviceCode=="order-service" and .type=="Entry")|.refs[0].parentSegmentId as $p|select(any($d.spans[]; .segmentId==$p and .serviceCode==$r))]|length'; }
+check "Spring Boot 挂在入口之下" "$(under_root <<<"$j")" 1
+check "包含中间件 span" "$(jq -r '["Cache","Database","Http","MQ"]-[.spans[]|select(.type=="Exit")|.layer]|join(",")|if .=="" then "齐全" else "缺 "+. end' <<<"$j")" 齐全
 post $B /api/orders BUY 1 >/dev/null; Tb=$(hdr x-trace-id)
-check "情况 B：经前端 Nginx 不断链" "$(trace "$Tb" 2 | jq -r '[.spans[].serviceCode]|unique|join(",")')" $ROOT,order-service
+check "情况 B：经前端 Nginx 不断链" "$(trace "$Tb" 2 | under_root)" 1
 req $R /order/api/orders/1 >/dev/null; Tr=$(hdr x-trace-id)
 [ -n "$Tr" ] && ok "rewrite-target 路由有追踪" || bad "rewrite-target 路由没有 X-Trace-Id"
 

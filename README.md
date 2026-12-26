@@ -4,8 +4,8 @@
 本仓库是可直接运行的实现，已在单节点 Kubernetes v1.37.1 上端到端验证。
 
 ```
-client ─> ingress-nginx (Lua 插件) ─┬─> order-service (Spring Boot + Java Agent) ─> Redis / MySQL / 撮合引擎 / Kafka
-                                    └─> 前端 Nginx ─/api/─> order-service
+client ─> 入口网关 ─┬─> order-service ─> Redis / MySQL / 撮合集群 / Kafka ─> strategy-gateway ─> MongoDB / Redis / 策略引擎
+                    └─> 前端 Nginx ─/api/─> order-service    ^──────── 有信号时再下单 ────────┘
 ```
 
 > **上生产前先看这里**
@@ -21,7 +21,7 @@ client ─> ingress-nginx (Lua 插件) ─┬─> order-service (Spring Boot + J
 
 ```bash
 sudo ./scripts/install-k8s.sh          # 没有集群时：kubeadm 单节点，结束时会打印要设置的环境变量
-export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn -DskipTests package
+export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn install 和 mvn -f tracing package
 ./scripts/build-images.sh              # 插件和业务镜像，直接导入 containerd
 ./scripts/deploy.sh                    # SkyWalking、业务、独立的测试 ingress-nginx
 ./scripts/verify.sh                    # 22 项验收
@@ -73,6 +73,34 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn -DskipTests pack
 - 自带插件把所有上游都记为 `upstream service`，拓扑图会出错；`trace-guard` 已改成 APISIX 的服务名，见[拓扑图](#拓扑图是否准确)。
 - 路由只在内存里，新 Pod 要等控制器推送配置后才就绪，最长约 1 分钟。生产上要多副本滚动更新。
 - 节点没有启用 IPv6 时必须设 `enableIPv6: false`，否则启动失败。
+
+## 用 apm-demo 的完整业务验收
+
+部署的是 apm-demo 的全部服务（3 节点撮合集群、策略引擎、策略网关），Java 服务用它自研的 agent 插件 `value-log-plugin`，
+两个引擎由 `trace-tailer` 旁路生成 span。apm-demo 本身没有改动。
+
+```bash
+./scripts/verify-apm.py browser    # 或 nginx、apisix
+```
+
+检查规则直接取自 apm-demo 的 `tracing/verify.py`，只把下单换成从入口发起。一次点击得到的 trace（36 个 span，同一棵树）：
+
+```
+demo-web → apisix-public → order-service → matching-engine
+                                         → Kafka → strategy-gateway → strategy-engine
+                                                                    → order-service → matching-engine
+```
+
+| 请求来源 | 结果 |
+|---|---|
+| 直接访问 order-service（原版 `verify.py`） | 24/24 |
+| 浏览器 → APISIX | 27/27 |
+| APISIX | 26/26 |
+| ingress-nginx | 26/26 |
+
+- apm-demo 的 `verify.py` 靠自己构造的 `sw8` 指定 TraceID，经过入口时会被当作伪造清除，所以不能直接对着入口跑。
+- 引擎的消息会附带 `sw8`（约 300 字节），从浏览器发起时也一样，能否接受多余字节的要求见 apm-demo 的文档。
+- `value-log-plugin` 会把 SQL、Redis、MongoDB 的实际值写进追踪系统，`deploy/demo.yaml` 为演示打开了这些开关，生产上要评估后关闭。
 
 ## 拓扑图是否准确
 

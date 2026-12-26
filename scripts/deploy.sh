@@ -14,6 +14,7 @@ helm upgrade --install ingress-sw-test ingress-nginx --repo https://kubernetes.g
 
 kubectl -n "$TEST_NS" rollout status deploy/ingress-sw-test-ingress-nginx-controller --timeout=180s
 kubectl apply -f "$DIR/deploy/ingress.yaml"
-for d in skywalking/deploy/skywalking-oap demo/deploy/mysql demo/deploy/kafka demo/deploy/frontend demo/deploy/order-service; do
+for d in skywalking/deploy/skywalking-oap demo/deploy/mysql demo/deploy/kafka demo/deploy/mongo demo/deploy/frontend \
+  demo/sts/matching demo/sts/strategy demo/deploy/order-service demo/deploy/strategy-gateway demo/deploy/matching-tailer demo/deploy/strategy-tailer; do
   kubectl -n "${d%%/*}" rollout status "${d#*/}" --timeout=240s
 done
