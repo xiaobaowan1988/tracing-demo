@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>全链路追踪演示</title>
+<h1>全链路追踪演示</h1>
+<button id="query">查询订单（XHR）</button>
+<button id="submit">下单（fetch）</button>
+<button id="missing">请求不存在的接口</button>
+<pre id="log"></pre>
+
+<script src="/app/skywalking-client-js.js"></script>
+<script>
+  // 采样由浏览器决定：抽中的页面，后面的网关和后端都会记录；没抽中就完全不加载追踪
+  const SAMPLE_RATE = 1;
+  if (Math.random() < SAMPLE_RATE) {
+    ClientMonitor.register({
+      collector: location.origin,         // 上报到同源的 /v3/segments，由入口转给 OAP
+      service: 'demo-web',                // 必须在 trace-guard 的 browser_services 里
+      serviceVersion: 'v1.0.0',
+      pagePath: location.pathname,
+      traceTimeInterval: 2000,            // 默认 60 秒。直接关闭标签页会丢掉还没上报的数据，所以要短
+      // 只给同源请求加 sw8。默认会加到第三方请求上，触发对方不认识的 CORS 预检而失败
+      noTraceOrigins: [new RegExp('^(?!' + location.origin.replace(/[.]/g, '\\.') + '$)')],
+      // 只要追踪，不采集性能和报错。1.1.0 里 autoTracePerf: false 关不掉性能上报，要靠 enableSPA: true 跳过它
+      enableSPA: true, autoTracePerf: false, jsErrors: false, apiErrors: false, resourceErrors: false,
+    });
+  }
+
+  const log = (name, status, id) => { document.querySelector('#log').textContent += `${name}  HTTP ${status}  X-Trace-Id: ${id}\n`; };
+  function query(url) {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url);
+    xhr.onload = () => log('GET ' + url, xhr.status, xhr.getResponseHeader('X-Trace-Id'));
+    xhr.send();
+  }
+  document.querySelector('#query').onclick = () => query('/api/orders/1');
+  document.querySelector('#missing').onclick = () => query('/api/not-exist');
+  document.querySelector('#submit').onclick = async () => {
+    const res = await fetch('/api/orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientOrderId: 'web-' + Date.now(), symbol: 'BTC-USDT', side: 'BUY', price: 1, qty: 1, source: 'USER' }),
+    });
+    log('POST /api/orders', res.status, res.headers.get('X-Trace-Id'));
+  };
+</script>

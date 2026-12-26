@@ -66,7 +66,7 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn -DskipTests pack
 
 与 ingress-nginx 版的差别：
 
-- 追踪由自带插件完成，不用打镜像。`trace-guard` 只负责清除伪造头、修正上游名和返回 `X-Trace-Id`，用 ConfigMap 挂载。
+- 追踪由自带插件完成，不用打镜像。`trace-guard` 负责清除伪造头、修正上游名、返回 `X-Trace-Id`，并在 worker 启动时就开始上报，用 ConfigMap 挂载。
 - 采样率、跳过规则都在 `GatewayProxy` 里，修改后几秒生效，不重启。但用 `kubectl` 直接改过之后，再执行 `helm upgrade` 不会改回来。
 - 注解要改写：`rewrite-target` 改为 `rewrite-target-regex` + `rewrite-target-regex-template`；`cors-expose-headers` 没有对应注解，要用 `ApisixPluginConfig`。对照 `deploy/ingress.yaml` 和 `deploy/apisix/ingress.yaml`。
 - `apisix.plugins` 会整体替换默认插件列表，用到的插件都要写上。
@@ -91,6 +91,30 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn -DskipTests pack
 **没有 agent 的反向代理会被并入它后面的服务。** 情况 B 的前端 Nginx 原样透传 `sw8`，只要转发过 API 请求，
 OAP 就把“前端”这个地址当成 `order-service`，之后静态页面的请求也算进去（实测 order-service 客户端侧变成 50）。
 ingress-nginx 和 APISIX 都是这样。要避免，就让入口把 `/api/` 直接转给后端（情况 A），或者给前端 Nginx 也接入追踪。
+
+## 前端全链路追踪
+
+用官方的 `skywalking-client-js`（1.1.0，要求 SkyWalking 10+），trace 从浏览器开始：`demo-web → apisix-public → order-service → MySQL/Kafka`，
+响应头 `X-Trace-Id` 就是浏览器生成的 TraceID。目前只在 APISIX 上实现，ingress-nginx 版插件仍会清除浏览器的 `sw8`。
+
+```bash
+./scripts/deploy-browser.sh        # 在 deploy-apisix.sh 之后执行
+node scripts/verify-browser.js     # 用真实 Chromium 点页面验收，需要 playwright
+```
+
+接入自己的前端，照 `demo/frontend/index.html` 配置，并注意：
+
+- **服务名要登记三处**：页面的 `service`、`trace-guard` 的 `browser_services`、`browser-tracing.yaml` 的 `service`。
+  换域名时还要改 `browser-tracing.yaml` 的 `host` 和 `peer`。
+- **`noTraceOrigins` 必须配**：默认给所有请求加 `sw8`，包括第三方接口，对方不允许这个头时请求会失败。自己的接口若跨域，要在 CORS 里允许 `sw8`。
+- **关闭性能采集要用 `enableSPA: true`**：1.1.0 里 `autoTracePerf: false` 仍会上报性能数据。
+- **采样由浏览器决定**：页面的 `SAMPLE_RATE` 抽中后，网关不再按 `sample_ratio` 丢弃，链路总是完整的。
+- **直接关闭标签页会丢数据**：还没上报的浏览器 span 会丢（网关和后端的还在），所以上报间隔设为 2 秒。站内跳转不受影响。
+- SDK 给每个请求单独生成一条 trace：一次点击发 3 个请求就是 3 条。浏览器 span 的名称是页面路径，具体接口看 `url` 标签。
+
+安全边界：入口只放行字段全部合规的浏览器 `sw8`（服务名在名单内、ID 是 UUID、地址等于当前域名等），其余照旧清除；
+外网只开放 `POST /v3/segments`，并校验内容、限流。**但浏览器里的数据本质上可以伪造**：有人仍能以 `demo-web` 的名义
+自选 TraceID 或上报假 span，所以这些 trace 只能用来排查问题，不能当审计依据。
 
 ## 需要知道的行为
 

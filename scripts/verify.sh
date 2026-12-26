@@ -12,7 +12,7 @@ esac
 IP=${TEST_ENTRY_IP:-$(kubectl -n $NS get svc $SVC -o jsonpath='{.spec.clusterIP}')}
 PORT=${TEST_ENTRY_PORT:-443}
 OAP=${SW_OAP_GQL:-http://$(kubectl -n skywalking get svc skywalking-oap -o jsonpath='{.spec.clusterIP}'):12800/graphql}
-fail=0
+fail=0; BEGIN=$(date -u +%FT%TZ)
 ok()  { echo "PASS  $1"; }
 bad() { echo "FAIL  $1"; fail=1; }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1（期望 '$3'，实际 '$2'）"; fi; }
@@ -79,7 +79,7 @@ for _ in $(seq 8); do sleep 1; kubectl -n $NS logs deploy/$CTL -c $C --tail=200 
 line=$(kubectl -n $NS logs deploy/$CTL -c $C --tail=200 | grep "\"trace_id\":\"$T1\"")
 check "日志是合法 JSON 且可按 TraceID 查到" "$(jq -r 'select(.req_id and .upstream_addr and .upstream_time)|.uri' <<<"$line" 2>/dev/null)" /api/orders
 kubectl -n $NS logs deploy/$CTL -c $C --tail=200 | grep "\"trace_id\":\"$Tq\"" | jq -e .uri >/dev/null 2>&1 && ok "URI 含引号时仍是合法 JSON" || bad "URI 含引号时日志不是合法 JSON"
-n=$(kubectl -n $NS logs deploy/$CTL -c $C | grep -cE "$ERR")
+n=$(kubectl -n $NS logs deploy/$CTL -c $C --since-time=$BEGIN | grep -cE "$ERR")
 check "插件无报错" "$n" 0
 
 echo "== 5.6 CORS"

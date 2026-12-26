@@ -1,0 +1,84 @@
+# 前端全链路追踪：app.example.com 的页面、接口和浏览器上报地址
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: browser-app, namespace: demo }
+spec:
+  ingressClassName: apisix
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - { path: /api, pathType: Prefix, backend: { service: { name: order-service, port: { number: 8081 } } } }
+          - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 80 } } } }
+---
+# 只开放这一个接口。OAP 的 12800 端口上还有查询接口，绝不能整个暴露到外网
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: browser-segments
+  namespace: skywalking
+  annotations:
+    k8s.apisix.apache.org/plugin-config-name: browser-segments
+    k8s.apisix.apache.org/http-allow-methods: "POST"
+spec:
+  ingressClassName: apisix
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - { path: /v3/segments, pathType: Exact, backend: { service: { name: skywalking-oap, port: { number: 12800 } } } }
+---
+apiVersion: apisix.apache.org/v2
+kind: ApisixPluginConfig
+metadata: { name: browser-segments, namespace: skywalking }
+spec:
+  ingressClassName: apisix
+  plugins:
+    # 每个打开的页面每分钟最多上报 30 次；同一出口 IP 后面可能有很多用户，不要设得太小
+    - name: limit-count
+      enable: true
+      config: { count: 600, time_window: 60, key: remote_addr, rejected_code: 429, policy: local }
+    # 只收 demo-web 自己的数据，否则任何人都能冒充后端服务上报
+    - name: request-validation
+      enable: true
+      config:
+        max_req_body_size: 262144
+        body_schema:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            additionalProperties: false
+            required: [traceId, traceSegmentId, service, serviceInstance, spans]
+            properties:
+              traceId: &uuid { type: string, pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }
+              traceSegmentId: *uuid
+              service: { enum: [demo-web] }
+              serviceInstance: { type: string, pattern: "^[A-Za-z0-9_.-]{1,64}$" }
+              spans:
+                type: array
+                minItems: 1
+                maxItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    operationName: { type: string, pattern: "^/[A-Za-z0-9_./:-]{0,127}$" }
+                    startTime: { type: integer }
+                    endTime: { type: integer }
+                    spanId: { enum: [0] }
+                    parentSpanId: { enum: [-1] }
+                    spanLayer: { enum: [Http] }
+                    spanType: { enum: [Exit] }
+                    isError: { type: boolean }
+                    componentId: { enum: [10001] }
+                    peer: { enum: [app.example.com] }
+                    tags:
+                      type: array
+                      maxItems: 10
+                      items:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          key: { type: string, maxLength: 64 }
+                          value: { type: string, maxLength: 2048 }
