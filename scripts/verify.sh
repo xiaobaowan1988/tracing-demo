@@ -1,14 +1,8 @@
 #!/bin/bash
 # 端到端验收。需要 kubectl、curl、jq、swctl，约 20 秒。有任何一项失败则退出码为 1
 set -uo pipefail
-# 用法：verify.sh [nginx|apisix]，两种入口跑同一套检查
-case "${1:-nginx}" in
-  nginx)  NS=${TEST_NS:-ingress-sw-test}; CTL=ingress-sw-test-ingress-nginx-controller; SVC=$CTL; C=controller
-          ROOT=ingress-nginx-public; ERR='skywalking plugin|running plugin .* error|error loading plugin|(Segment|Instance) report fails|Agent ping fails' ;;
-  apisix) NS=apisix; CTL=apisix; SVC=apisix-gateway; C=apisix
-          ROOT=apisix-public; ERR='\[error\].*(skywalking|trace-guard|report fails|ping fails)' ;;
-  *) echo "用法：$0 [nginx|apisix]"; exit 2 ;;
-esac
+NS=apisix; CTL=apisix; SVC=apisix-gateway; C=apisix; ROOT=apisix-public
+ERR='\[error\].*(skywalking|trace-guard|report fails|ping fails)'
 IP=${TEST_ENTRY_IP:-$(kubectl -n $NS get svc $SVC -o jsonpath='{.spec.clusterIP}')}
 PORT=${TEST_ENTRY_PORT:-443}
 OAP=${SW_OAP_GQL:-http://$(kubectl -n skywalking get svc skywalking-oap -o jsonpath='{.spec.clusterIP}'):12800/graphql}
@@ -24,7 +18,8 @@ HDR=$(mktemp); trap 'rm -f "$HDR"' EXIT
 req() { local h=$1 p=$2; shift 2; : > "$HDR"
   curl -sk --http1.1 -m 15 --noproxy '*' -D "$HDR" --resolve "$h:$PORT:$IP" "$@" "https://$h:$PORT$p"; }
 hdr() { grep -i "^$1:" "$HDR" | tail -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
-order() { echo "{\"clientOrderId\":\"v-$RANDOM$RANDOM-$(date +%s%N)\",\"symbol\":\"BTC-USDT\",\"side\":\"$1\",\"price\":$2,\"qty\":1,\"source\":\"USER\"}"; }
+# 与 verify-apm.py 的基准价一致，并标记为 STRATEGY 以免触发策略，否则会影响它依赖的均线和订单簿
+order() { echo "{\"clientOrderId\":\"v-$RANDOM$RANDOM-$(date +%s%N)\",\"symbol\":\"BTC-USDT\",\"side\":\"$1\",\"price\":$2,\"qty\":1,\"source\":\"STRATEGY\"}"; }
 post() { req "$1" "$2" -H 'Content-Type: application/json' -d "$(order "$3" "$4")"; }
 # 等 trace 里出现指定服务数后输出完整 JSON。上报后要过一会儿才能查到，实测可能超过 15 秒
 trace() { local j; for _ in $(seq 45); do
@@ -38,8 +33,8 @@ FAKE="1-ZmFrZQ==-ZmFrZQ==-0-ZmFrZQ==-ZmFrZQ==-L2Zha2U=-MTI3LjAuMC4x"
 for _ in $(seq 20); do [ "$(req $A /api/orders/1 -o /dev/null -w '%{http_code}')" != 000 ] && break; sleep 1; done
 
 echo "== 5.1 X-Trace-Id"
-post $A /api/orders SELL 20000 >/dev/null
-body=$(post $A /api/orders BUY 20000); T1=$(hdr x-trace-id); echo "      $body"
+post $A /api/orders SELL 10000 >/dev/null
+body=$(post $A /api/orders BUY 10000); T1=$(hdr x-trace-id); echo "      $body"
 req $A /api/orders/1 >/dev/null; T2=$(hdr x-trace-id)
 [ -n "$T1" ] && [ "$T1" != "$T2" ] && ok "两次请求的 TraceID 非空且不同: $T1" || bad "TraceID: '$T1' '$T2'"
 check "全链路下单成交" "$(jq -r .status <<<"$body" 2>/dev/null)" FILLED
@@ -47,7 +42,7 @@ check "全链路下单成交" "$(jq -r .status <<<"$body" 2>/dev/null)" FILLED
 echo "== 5.2 完整调用树"
 j=$(trace "$T1" 2)
 check "根 span 属于入口" "$(jq -r '.spans[]|select(.parentSpanId==-1 and (.refs|length)==0)|.serviceCode' <<<"$j" | sort -u | paste -sd,)" $ROOT
-# 策略网关会在同一条 trace 里再下一单，所以只数直接挂在入口下的
+# 只数直接挂在入口下的
 under_root() { jq -r --arg r $ROOT '. as $d|[.spans[]|select(.serviceCode=="order-service" and .type=="Entry")|.refs[0].parentSegmentId as $p|select(any($d.spans[]; .segmentId==$p and .serviceCode==$r))]|length'; }
 check "Spring Boot 挂在入口之下" "$(under_root <<<"$j")" 1
 check "包含中间件 span" "$(jq -r '["Cache","Database","Http","MQ"]-[.spans[]|select(.type=="Exit")|.layer]|join(",")|if .=="" then "齐全" else "缺 "+. end' <<<"$j")" 齐全
@@ -86,6 +81,6 @@ check "插件无报错" "$n" 0
 
 echo "== 5.6 CORS"
 expose() { grep -i '^access-control-expose-headers:' "$HDR" | cut -d: -f2- | tr -d ' \r' | paste -sd'|'; }
-req $A /api/orders/1 >/dev/null; check "普通 Ingress：由插件的 SW_EXPOSE_CORS 添加" "$(expose)" X-Trace-Id
-req $B /echo -H 'Origin: https://other.example.com' >/dev/null; check "enable-cors 的 Ingress：由注解提供" "$(expose)" X-Foo,X-Trace-Id
+req $A /api/orders/1 >/dev/null; check "普通 Ingress：由 trace-guard 添加" "$(expose)" X-Trace-Id
+req $B /echo -H 'Origin: https://other.example.com' >/dev/null; check "启用 cors 插件的 Ingress：由 ApisixPluginConfig 提供" "$(expose)" X-Foo,X-Trace-Id
 exit $fail

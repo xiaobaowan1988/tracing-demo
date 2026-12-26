@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""用 apm-demo 自带的 tracing/verify.py 检查从入口进来的 trace：verify-apm.py [browser|nginx|apisix]
+"""用 apm-demo 自带的 tracing/verify.py 检查从入口进来的 trace：verify-apm.py [browser|apisix]
 
-检查规则全部来自 apm-demo，这里只替换请求的发起方式：browser 用真实浏览器点页面，另外两个用普通 HTTP 请求。
+检查规则全部来自 apm-demo，这里只替换请求的发起方式：browser 用真实浏览器点页面，apisix 用普通 HTTP 请求。
 需要 APM_DEMO、kubectl，browser 还需要 node 和 playwright。
 """
 import importlib.util
@@ -14,9 +14,7 @@ import urllib.request
 import uuid
 
 GATEWAYS = {"browser": ("apisix", "apisix-gateway", "app.example.com", ["demo-web", "apisix-public"]),
-            "apisix": ("apisix", "apisix-gateway", "app.example.com", ["apisix-public"]),
-            "nginx": ("ingress-sw-test", "ingress-sw-test-ingress-nginx-controller", "api-test.example.com",
-                      ["ingress-nginx-public"])}
+            "apisix": ("apisix", "apisix-gateway", "app.example.com", ["apisix-public"])}
 mode = sys.argv[1] if len(sys.argv) > 1 else "browser"
 namespace, service, host, entry = GATEWAYS[mode]
 

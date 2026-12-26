@@ -1,5 +1,5 @@
 #!/bin/bash
-# 部署 APISIX，与测试 ingress-nginx 并存。先执行 deploy.sh（SkyWalking 和业务由它部署）
+# 部署入口网关 APISIX。先执行 deploy.sh（SkyWalking 和业务由它部署）
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 NS=apisix

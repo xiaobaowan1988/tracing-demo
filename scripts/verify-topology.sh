@@ -1,12 +1,9 @@
 #!/bin/bash
-# 拓扑准确性对账：verify-topology.sh [nginx|apisix]
+# 拓扑准确性对账
 # 给 4 个后端发不同数量的请求，对比拓扑每条边上客户端侧（入口上报）、服务端侧（后端上报）的请求数。约 2 分半
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")/.." && pwd)
-case "${1:-apisix}" in
-  nginx)  NS=ingress-sw-test; SVC=ingress-sw-test-ingress-nginx-controller; ROOT=ingress-nginx-public; CLASS=nginx-sw-test ;;
-  apisix) NS=apisix; SVC=apisix-gateway; ROOT=apisix-public; CLASS=apisix ;;
-esac
+NS=apisix; SVC=apisix-gateway; ROOT=apisix-public
 IP=$(kubectl -n $NS get svc $SVC -o jsonpath='{.spec.clusterIP}')
 OAP=http://$(kubectl -n skywalking get svc skywalking-oap -o jsonpath='{.spec.clusterIP}'):12800/graphql
 
@@ -17,7 +14,7 @@ for s in user-service pay-service; do
      |(.template.spec.containers[0].env[]|select(.name=="SW_AGENT_NAME")|.value)=$s)}' | kubectl apply -f - >/dev/null
   kubectl -n demo create service clusterip $s --tcp=8081:8081 --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 done
-sed "s/CLASS/$CLASS/" "$DIR/deploy/topology-ingress.yaml" | kubectl apply -f - >/dev/null
+kubectl apply -f "$DIR/deploy/topology-ingress.yaml" >/dev/null
 for s in user-service pay-service; do kubectl -n demo rollout status deploy/$s --timeout=120s >/dev/null; done
 
 # frontend 访问 /，它的 /api/ 会再转给 order-service，混在一起没法对账

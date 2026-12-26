@@ -47,7 +47,7 @@ ingress-controller:
         enabled: true
         config:
           sample_ratio: 1
-          # 相当于 ingress-nginx 版插件的跳过规则
+          # 跳过规则：健康检查、静态资源、WebSocket
           _meta:
             filter:
               - ["uri", "!", "~~", "^/(healthz|readyz|livez|metrics|v3/segments)$"]

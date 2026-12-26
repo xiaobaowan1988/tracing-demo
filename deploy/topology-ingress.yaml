@@ -1,9 +1,9 @@
-# 拓扑验证用：每个域名对应一个后端。CLASS 由 verify-topology.sh 替换成 nginx-sw-test 或 apisix
+# 拓扑验证用：每个域名对应一个后端
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: { name: topology-CLASS, namespace: demo }
+metadata: { name: topology-apisix, namespace: demo }
 spec:
-  ingressClassName: CLASS
+  ingressClassName: apisix
   rules:
     - host: order.topo.example.com
       http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: order-service, port: { number: 8081 } } } }] }

@@ -1,4 +1,4 @@
-# 与 deploy/ingress.yaml 相同的三条路由，注解换成 APISIX 的写法
+# 情况 A：Ingress 直转 Spring Boot
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata: { name: apisix-api-direct, namespace: demo }
@@ -12,6 +12,7 @@ spec:
           - { path: /api, pathType: Prefix, backend: { service: { name: order-service, port: { number: 8081 } } } }
           - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 80 } } } }
 ---
+# 情况 B：经前端 Nginx 反代；顺带开启 CORS
 # enable-cors 注解不支持 expose headers，所以用 ApisixPluginConfig
 apiVersion: apisix.apache.org/v2
 kind: ApisixPluginConfig
@@ -39,6 +40,7 @@ spec:
         paths:
           - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 80 } } } }
 ---
+# 改写路径：/order/api/... -> /api/...
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
