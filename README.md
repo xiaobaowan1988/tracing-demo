@@ -100,7 +100,7 @@ demo-web → apisix-public → order-service → matching-engine
 
 - apm-demo 的 `verify.py` 靠自己构造的 `sw8` 指定 TraceID，经过入口时会被当作伪造清除，所以不能直接对着入口跑。
 - 引擎的消息会附带 `sw8`（约 300 字节），从浏览器发起时也一样，能否接受多余字节的要求见 apm-demo 的文档。
-- `value-log-plugin` 会把 SQL、Redis、MongoDB 的实际值写进追踪系统，`deploy/demo.yaml` 为演示打开了这些开关，生产上要评估后关闭。
+- `value-log-plugin` 会把 SQL、Redis、MongoDB、Kafka 的实际值写进追踪系统，`deploy/demo.yaml` 为演示打开了这些开关，生产上要评估后关闭。
 
 ## 拓扑图是否准确
 
