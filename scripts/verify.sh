@@ -1,9 +1,15 @@
 #!/bin/bash
 # 端到端验收。需要 kubectl、curl、jq、swctl，约 20 秒。有任何一项失败则退出码为 1
 set -uo pipefail
-NS=${TEST_NS:-ingress-sw-test}
-CTL=ingress-sw-test-ingress-nginx-controller
-IP=${TEST_ENTRY_IP:-$(kubectl -n $NS get svc $CTL -o jsonpath='{.spec.clusterIP}')}
+# 用法：verify.sh [nginx|apisix]，两种入口跑同一套检查
+case "${1:-nginx}" in
+  nginx)  NS=${TEST_NS:-ingress-sw-test}; CTL=ingress-sw-test-ingress-nginx-controller; SVC=$CTL; C=controller
+          ROOT=ingress-nginx-public; ERR='skywalking plugin|running plugin .* error|error loading plugin|(Segment|Instance) report fails|Agent ping fails' ;;
+  apisix) NS=apisix; CTL=apisix; SVC=apisix-gateway; C=apisix
+          ROOT=apisix-public; ERR='\[error\].*(skywalking|trace-guard|report fails|ping fails)' ;;
+  *) echo "用法：$0 [nginx|apisix]"; exit 2 ;;
+esac
+IP=${TEST_ENTRY_IP:-$(kubectl -n $NS get svc $SVC -o jsonpath='{.spec.clusterIP}')}
 PORT=${TEST_ENTRY_PORT:-443}
 OAP=${SW_OAP_GQL:-http://$(kubectl -n skywalking get svc skywalking-oap -o jsonpath='{.spec.clusterIP}'):12800/graphql}
 fail=0
@@ -20,8 +26,8 @@ req() { local h=$1 p=$2; shift 2; : > "$HDR"
 hdr() { grep -i "^$1:" "$HDR" | tail -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
 order() { echo "{\"clientOrderId\":\"v-$RANDOM$RANDOM-$(date +%s%N)\",\"symbol\":\"BTC-USDT\",\"side\":\"$1\",\"price\":$2,\"qty\":1,\"source\":\"USER\"}"; }
 post() { req "$1" "$2" -H 'Content-Type: application/json' -d "$(order "$3" "$4")"; }
-# 等 trace 里出现指定服务数后输出完整 JSON（插件 3 秒上报一次）
-trace() { local j; for _ in $(seq 15); do
+# 等 trace 里出现指定服务数后输出完整 JSON。上报后要过一会儿才能查到，实测可能超过 15 秒
+trace() { local j; for _ in $(seq 45); do
     j=$(swctl --base-url "$OAP" --display json trace "$1" 2>/dev/null)
     [ "$(jq '[.spans[].serviceCode]|unique|length' <<<"$j" 2>/dev/null || echo 0)" -ge "$2" ] && break; sleep 1; done; echo "$j"; }
 
@@ -40,11 +46,11 @@ check "全链路下单成交" "$(jq -r .status <<<"$body" 2>/dev/null)" FILLED
 
 echo "== 5.2 完整调用树"
 j=$(trace "$T1" 2)
-check "根 span 属于 ingress" "$(jq -r '.spans[]|select(.parentSpanId==-1 and (.refs|length)==0)|.serviceCode' <<<"$j" | sort -u | paste -sd,)" ingress-nginx-public
-check "Spring Boot 挂在 ingress 之下" "$(jq -r '. as $d|.spans[]|select(.serviceCode=="order-service" and .type=="Entry")|.refs[0].parentSegmentId as $p|$d.spans[]|select(.segmentId==$p)|.serviceCode' <<<"$j" | sort -u)" ingress-nginx-public
+check "根 span 属于入口" "$(jq -r '.spans[]|select(.parentSpanId==-1 and (.refs|length)==0)|.serviceCode' <<<"$j" | sort -u | paste -sd,)" $ROOT
+check "Spring Boot 挂在入口之下" "$(jq -r '. as $d|.spans[]|select(.serviceCode=="order-service" and .type=="Entry")|.refs[0].parentSegmentId as $p|$d.spans[]|select(.segmentId==$p)|.serviceCode' <<<"$j" | sort -u)" $ROOT
 check "包含中间件 span" "$(jq -r '[.spans[]|select(.type=="Exit")|.layer]|unique|join(",")' <<<"$j")" "Cache,Database,Http,MQ"
 post $B /api/orders BUY 1 >/dev/null; Tb=$(hdr x-trace-id)
-check "情况 B：经前端 Nginx 不断链" "$(trace "$Tb" 2 | jq -r '[.spans[].serviceCode]|unique|join(",")')" ingress-nginx-public,order-service
+check "情况 B：经前端 Nginx 不断链" "$(trace "$Tb" 2 | jq -r '[.spans[].serviceCode]|unique|join(",")')" $ROOT,order-service
 req $R /order/api/orders/1 >/dev/null; Tr=$(hdr x-trace-id)
 [ -n "$Tr" ] && ok "rewrite-target 路由有追踪" || bad "rewrite-target 路由没有 X-Trace-Id"
 
@@ -66,12 +72,14 @@ for p in /healthz /assets/app.js; do req $A $p >/dev/null; check "$p 不追踪" 
 req $B /echo -H 'Upgrade: websocket' >/dev/null; check "WebSocket 不追踪" "$(skipped)" 跳过
 
 echo "== 5.5 日志"
-req $A '/api/orders/x"y' >/dev/null; Tq=$(hdr x-trace-id); sleep 1
+req $A '/api/orders/x"y' >/dev/null; Tq=$(hdr x-trace-id); [ -n "$Tq" ] || Tq=none
+# APISIX 的访问日志有缓冲，约 3 秒才写出
+for _ in $(seq 8); do sleep 1; kubectl -n $NS logs deploy/$CTL -c $C --tail=200 | grep -q "\"trace_id\":\"$Tq\"" && break; done
 [ -n "$T1" ] || T1=none
-line=$(kubectl -n $NS logs deploy/$CTL -c controller --tail=200 | grep "\"trace_id\":\"$T1\"")
-check "日志是合法 JSON 且可按 TraceID 查到" "$(jq -r 'select(.req_id and .upstream_addr and .upstream_time)|.upstream' <<<"$line" 2>/dev/null)" demo-order-service-8081
-kubectl -n $NS logs deploy/$CTL -c controller --tail=200 | grep "\"trace_id\":\"$Tq\"" | jq -e .uri >/dev/null 2>&1 && ok "URI 含引号时仍是合法 JSON" || bad "URI 含引号时日志不是合法 JSON"
-n=$(kubectl -n $NS logs deploy/$CTL -c controller | grep -cE 'skywalking plugin|running plugin .* error|error loading plugin|(Segment|Instance) report fails|Agent ping fails')
+line=$(kubectl -n $NS logs deploy/$CTL -c $C --tail=200 | grep "\"trace_id\":\"$T1\"")
+check "日志是合法 JSON 且可按 TraceID 查到" "$(jq -r 'select(.req_id and .upstream_addr and .upstream_time)|.uri' <<<"$line" 2>/dev/null)" /api/orders
+kubectl -n $NS logs deploy/$CTL -c $C --tail=200 | grep "\"trace_id\":\"$Tq\"" | jq -e .uri >/dev/null 2>&1 && ok "URI 含引号时仍是合法 JSON" || bad "URI 含引号时日志不是合法 JSON"
+n=$(kubectl -n $NS logs deploy/$CTL -c $C | grep -cE "$ERR")
 check "插件无报错" "$n" 0
 
 echo "== 5.6 CORS"

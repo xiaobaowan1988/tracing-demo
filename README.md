@@ -12,7 +12,7 @@ client ─> ingress-nginx (Lua 插件) ─┬─> order-service (Spring Boot + J
 > - ingress-nginx **v1.12.0 起删除了 Lua 插件机制**（[#11821](https://github.com/kubernetes/ingress-nginx/pull/11821)）。
 >   本方案最高只能用 v1.11.8（chart 4.11.8），不指定 `--version` 会装上不支持插件的新版本。
 > - 整个项目已在 2026-03 停止维护，之后的漏洞不会再修。适合给存量的 1.11.x 使用，不建议为此新建或降级入口；
->   新入口应选仍在维护、支持 SkyWalking 的网关（例如 APISIX 有 `skywalking` 插件）。
+>   新入口应选仍在维护、支持 SkyWalking 的网关，见下面的 [APISIX](#apisix)。
 
 ## 运行
 
@@ -48,8 +48,35 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn -DskipTests pack
 
 原手册里的地址还带有 Markdown 链接残留（`[http://...](http://...)`），直接复制会出错。
 
+## APISIX
+
+同一套验收，APISIX 3.21.0（Ingress Controller 2.2.0，无 etcd）与 ingress-nginx 并存部署：
+
+```bash
+./scripts/deploy-apisix.sh        # 在 deploy.sh 之后执行
+./scripts/verify.sh apisix
+```
+
+| 配置 | 结果 |
+|---|---|
+| 只启用自带的 `skywalking` 插件 | 8/22。能向后端传递 `sw8`，但不返回 `X-Trace-Id`，外部可以用 `sw8` 或 `Request-Id` 指定 TraceID |
+| 加上 `plugin/apisix/trace-guard.lua` 和跳过规则 | 22/22 |
+
+8/22 里有一部分失败只是因为没有 `X-Trace-Id`，脚本无从查询，不代表断链。
+
+与 ingress-nginx 版的差别：
+
+- 追踪由自带插件完成，不用打镜像。`trace-guard` 只负责清除伪造头和返回 `X-Trace-Id`，用 ConfigMap 挂载。
+- 采样率、跳过规则都在 `GatewayProxy` 里，修改后几秒生效，不重启。但用 `kubectl` 直接改过之后，再执行 `helm upgrade` 不会改回来。
+- 注解要改写：`rewrite-target` 改为 `rewrite-target-regex` + `rewrite-target-regex-template`；`cors-expose-headers` 没有对应注解，要用 `ApisixPluginConfig`。对照 `deploy/ingress.yaml` 和 `deploy/apisix/ingress.yaml`。
+- `apisix.plugins` 会整体替换默认插件列表，用到的插件都要写上。
+- 自带插件把所有上游都记为 `upstream service`，trace 里看不出具体转发到哪个服务，服务多时拓扑图可能不准确（未验证）。
+- 路由只在内存里，新 Pod 要等控制器推送配置后才就绪，最长约 1 分钟。生产上要多副本滚动更新。
+- 节点没有启用 IPv6 时必须设 `enableIPv6: false`，否则启动失败。
+
 ## 需要知道的行为
 
+- 刚产生的 trace 不能马上查到，实测可能超过 15 秒，期间可能只看到一部分 span。
 - **采样只影响入口**。未采中的请求没有 `X-Trace-Id`，也不向后端传 `sw8`，后端 agent 会按自己的采样率另起一条 trace。
 - 上报的 `http.params` 是完整 URL，**包含查询参数**。URL 里有 token 等敏感信息时要先处理。
 - span 名就是请求路径，`/api/orders/1`、`/api/orders/2` 是不同的 endpoint，路径带 ID 的接口多时要在 OAP 侧做归并。

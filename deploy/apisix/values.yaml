@@ -1,0 +1,53 @@
+# APISIX 3.21 + Ingress Controller 2.2，API-driven standalone：不需要 etcd，路由由 Ingress Controller 推送到内存
+etcd: { enabled: false }
+service: { type: NodePort }
+
+apisix:
+  enableIPv6: false     # 节点没有启用 IPv6 时必须关闭，否则 nginx 起不来
+  deployment:
+    role_traditional: { config_provider: yaml }
+  ssl: { enabled: true }
+
+  # 这个列表会整体替换 APISIX 的默认插件列表，用到的都要写上。skywalking 默认不启用；trace-guard 由 chart 追加
+  plugins: [skywalking, cors, proxy-rewrite, redirect, response-rewrite]
+  customPlugins:
+    enabled: true
+    luaPath: "/opts/custom_plugins/?.lua"
+    plugins:
+      - name: trace-guard
+        attrs: {}
+        configMap:
+          name: trace-guard
+          mounts: [{ key: trace-guard.lua, path: /opts/custom_plugins/apisix/plugins/trace-guard.lua }]
+  pluginAttrs:
+    skywalking:
+      service_name: apisix-public
+      service_instance_name: "$hostname"
+      endpoint_addr: http://skywalking-oap.skywalking.svc.cluster.local:12800
+
+  nginx:
+    logs:
+      accessLogFormatEscape: json
+      accessLogFormat: '{"ts":"$time_iso8601","req_id":"$request_id","trace_id":"$sent_http_x_trace_id","sw8":"$http_sw8","method":"$request_method","uri":"$uri","status":$status,"upstream_addr":"$upstream_addr","req_time":$request_time,"upstream_time":"$upstream_response_time"}'
+
+ingress-controller:
+  enabled: true
+  config:
+    provider: { type: apisix-standalone }
+    kubernetes: { ingressClass: apisix }
+  gatewayProxy:
+    # 这里的插件是全局规则，对所有路由生效
+    plugins:
+      - name: trace-guard
+        enabled: true
+        config: {}
+      - name: skywalking
+        enabled: true
+        config:
+          sample_ratio: 1
+          # 相当于 ingress-nginx 版插件的跳过规则
+          _meta:
+            filter:
+              - ["uri", "!", "~~", "^/(healthz|readyz|livez|metrics)$"]
+              - ["uri", "!", "~*", "\\.(css|js|png|jpe?g|gif|svg|ico|woff2?|ttf|map)$"]
+              - ["http_upgrade", "!", "~*", "^websocket$"]

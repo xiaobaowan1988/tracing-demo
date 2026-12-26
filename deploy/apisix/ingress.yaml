@@ -1,0 +1,59 @@
+# 与 deploy/ingress.yaml 相同的三条路由，注解换成 APISIX 的写法
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: apisix-api-direct, namespace: demo }
+spec:
+  ingressClassName: apisix
+  tls: [{ hosts: [api-test.example.com], secretName: apisix-demo-tls }]
+  rules:
+    - host: api-test.example.com
+      http:
+        paths:
+          - { path: /api, pathType: Prefix, backend: { service: { name: order-service, port: { number: 8081 } } } }
+          - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 80 } } } }
+---
+# enable-cors 注解不支持 expose headers，所以用 ApisixPluginConfig
+apiVersion: apisix.apache.org/v2
+kind: ApisixPluginConfig
+metadata: { name: cors, namespace: demo }
+spec:
+  ingressClassName: apisix
+  plugins:
+    - name: cors
+      enable: true
+      config: { expose_headers: "X-Foo,X-Trace-Id" }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: apisix-via-frontend
+  namespace: demo
+  annotations:
+    k8s.apisix.apache.org/plugin-config-name: cors
+spec:
+  ingressClassName: apisix
+  tls: [{ hosts: [web-test.example.com], secretName: apisix-demo-tls }]
+  rules:
+    - host: web-test.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: apisix-api-rewrite
+  namespace: demo
+  annotations:
+    k8s.apisix.apache.org/use-regex: "true"
+    k8s.apisix.apache.org/rewrite-target-regex: "^/(order|front)(/|$)(.*)"
+    k8s.apisix.apache.org/rewrite-target-regex-template: "/$3"
+spec:
+  ingressClassName: apisix
+  tls: [{ hosts: [rewrite-test.example.com], secretName: apisix-demo-tls }]
+  rules:
+    - host: rewrite-test.example.com
+      http:
+        paths:
+          - { path: "/order/.*", pathType: ImplementationSpecific, backend: { service: { name: order-service, port: { number: 8081 } } } }
+          - { path: "/front/.*", pathType: ImplementationSpecific, backend: { service: { name: frontend, port: { number: 80 } } } }
