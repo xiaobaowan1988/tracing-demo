@@ -72,17 +72,28 @@ demo-web → apisix-public → order-service → matching-engine
 
 ## 拓扑图是否准确
 
-`./scripts/verify-topology.sh` 给 4 个后端分别发 10/20/30/40 个请求，再和拓扑图里的请求数对账。
-“客户端侧”由入口上报，“服务端侧”由后端 agent 上报：
+`./scripts/verify-topology.py` 从网关下单，走完撮合、Kafka、策略整条链路，再逐条边比较拓扑图里的请求数和真实次数。
+真实次数由 MySQL 里新增的订单和成交换算，不依赖追踪数据。“客户端侧”由调用方上报，“服务端侧”由被调用方上报。
+实测 66 笔网关委托、6 笔策略委托、36 笔成交，12 条边全部一致：
 
-| 目标（真实请求数） | APISIX 自带插件，客户端侧 | 加上 `trace-guard`，客户端侧 | 服务端侧 |
-|---|---|---|---|
-| order-service (10) | **100** | 10 | 10 |
-| user-service (20) | **0** | 20 | 20 |
-| pay-service (30) | **0** | 30 | 30 |
-| frontend，无 agent (40) | 不显示 | 40，节点名是 `demo_<Ingress 名>_<规则序号>-<路径序号>` | 无 |
+| 拓扑边 | 客户端侧 | 服务端侧 |
+|---|---|---|
+| User → apisix-public | 无 | 116 |
+| apisix-public → order-service | 76 | 76 |
+| apisix-public → frontend（显示为 `demo_<Ingress 名>_<规则序号>-<路径序号>`） | 40 | 无 agent |
+| order-service → MySQL / Redis / Kafka | 262 / 108 / 36 | 无 agent |
+| order-service → matching-engine | 72 | 72 |
+| Kafka → strategy-gateway | 无 | 36 |
+| strategy-gateway → strategy-engine | 36 | 36 |
+| strategy-gateway → MongoDB / Redis | 42 / 6 | 无 agent |
+| strategy-gateway → order-service | 6 | 6 |
 
-（第一列那次 frontend 的请求走的是 `/api/`，服务端侧 order-service 相应为 50；修正后的测试改为访问 `/`。）
+连接池回收旧连接时会多出几次 MySQL 的 `Connection/close`，脚本允许这部分误差。以下几点不处理就会对不上：
+
+**上游名。** APISIX 自带插件把所有上游都记为 `upstream service`，网关的全部请求会算到同一个后端，由 `trace-guard` 修正。
+
+**集群地址过长。** OAP 默认把服务名截断到 70 个字符，撮合集群 3 个节点的地址拼起来有 143 个，截断后对不上，
+order-service → matching-engine 的客户端侧指标就是空的。`deploy/skywalking.yaml` 里已设 `SW_SERVICE_NAME_MAX_LENGTH=200`。
 
 **没有 agent 的反向代理必须改写 `sw8` 的最后一段。** 这一段是“上一跳访问的地址”。情况 B 的前端 Nginx 若原样透传，
 后端 agent 会告诉 OAP“前端的地址就是 `order-service`”，只要转发过一次 API 请求，之后前端的静态页面请求也全算到它头上
@@ -99,6 +110,7 @@ map $http_sw8 $sw8_upstream {
 
 - 每个上游要用各自的地址，转发到多个后端时要写多个 `map`。
 - **已经记错的地址不会马上恢复**，重启 OAP 也没用。要尽快恢复，就给对应的 Ingress 换个名字，让 APISIX 生成新地址。
+  地址里含规则序号，所以调整 Ingress 的规则顺序也会记错，同样要换名字。
 - 前端 Nginx 自己不产生 span，trace 里看不到它这一跳。需要的话只能给它接入追踪。
 
 ## 前端全链路追踪

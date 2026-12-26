@@ -1,15 +1,12 @@
-# 拓扑验证用：每个域名对应一个后端
+# 拓扑对账用的入口：order-service 有 agent，frontend 没有。
+# 调整规则顺序时要换个名字：APISIX 按序号生成地址，OAP 会沿用旧的对应关系
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: { name: topology, namespace: demo }
+metadata: { name: topology-apm, namespace: demo }
 spec:
   ingressClassName: apisix
   rules:
     - host: order.topo.example.com
       http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: order-service, port: { number: 8081 } } } }] }
-    - host: user.topo.example.com
-      http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: user-service, port: { number: 8081 } } } }] }
-    - host: pay.topo.example.com
-      http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: pay-service, port: { number: 8081 } } } }] }
-    - host: web.topo.example.com      # frontend 没有 agent
+    - host: web.topo.example.com
       http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 80 } } } }] }
