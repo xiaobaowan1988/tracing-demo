@@ -66,13 +66,31 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn -DskipTests pack
 
 与 ingress-nginx 版的差别：
 
-- 追踪由自带插件完成，不用打镜像。`trace-guard` 只负责清除伪造头和返回 `X-Trace-Id`，用 ConfigMap 挂载。
+- 追踪由自带插件完成，不用打镜像。`trace-guard` 只负责清除伪造头、修正上游名和返回 `X-Trace-Id`，用 ConfigMap 挂载。
 - 采样率、跳过规则都在 `GatewayProxy` 里，修改后几秒生效，不重启。但用 `kubectl` 直接改过之后，再执行 `helm upgrade` 不会改回来。
 - 注解要改写：`rewrite-target` 改为 `rewrite-target-regex` + `rewrite-target-regex-template`；`cors-expose-headers` 没有对应注解，要用 `ApisixPluginConfig`。对照 `deploy/ingress.yaml` 和 `deploy/apisix/ingress.yaml`。
 - `apisix.plugins` 会整体替换默认插件列表，用到的插件都要写上。
-- 自带插件把所有上游都记为 `upstream service`，trace 里看不出具体转发到哪个服务，服务多时拓扑图可能不准确（未验证）。
+- 自带插件把所有上游都记为 `upstream service`，拓扑图会出错；`trace-guard` 已改成 APISIX 的服务名，见[拓扑图](#拓扑图是否准确)。
 - 路由只在内存里，新 Pod 要等控制器推送配置后才就绪，最长约 1 分钟。生产上要多副本滚动更新。
 - 节点没有启用 IPv6 时必须设 `enableIPv6: false`，否则启动失败。
+
+## 拓扑图是否准确
+
+`./scripts/verify-topology.sh [nginx|apisix]` 给 4 个后端分别发 10/20/30/40 个请求，再和拓扑图里的请求数对账。
+“客户端侧”由入口上报，“服务端侧”由后端 agent 上报：
+
+| 目标（真实请求数） | APISIX 自带插件，客户端侧 | 加上 `trace-guard`，客户端侧 | 服务端侧 |
+|---|---|---|---|
+| order-service (10) | **100** | 10 | 10 |
+| user-service (20) | **0** | 20 | 20 |
+| pay-service (30) | **0** | 30 | 30 |
+| frontend，无 agent (40) | 不显示 | 40，节点名是 `demo_<Ingress 名>_<规则序号>-<路径序号>` | 无 |
+
+（第一列那次 frontend 的请求走的是 `/api/`，服务端侧 order-service 相应为 50；修正后的测试改为访问 `/`。）
+
+**没有 agent 的反向代理会被并入它后面的服务。** 情况 B 的前端 Nginx 原样透传 `sw8`，只要转发过 API 请求，
+OAP 就把“前端”这个地址当成 `order-service`，之后静态页面的请求也算进去（实测 order-service 客户端侧变成 50）。
+ingress-nginx 和 APISIX 都是这样。要避免，就让入口把 `/api/` 直接转给后端（情况 A），或者给前端 Nginx 也接入追踪。
 
 ## 需要知道的行为
 

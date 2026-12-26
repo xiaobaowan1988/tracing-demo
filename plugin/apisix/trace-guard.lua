@@ -1,4 +1,4 @@
--- 配合 APISIX 自带的 skywalking 插件：清除外部伪造的追踪头，并在响应头返回 X-Trace-Id
+-- 配合 APISIX 自带的 skywalking 插件：清除外部伪造的追踪头、修正上游名、在响应头返回 X-Trace-Id
 local core = require("apisix.core")
 local ngx = ngx
 
@@ -27,6 +27,13 @@ end
 function _M.access(_, ctx)
     if ctx.trace_guard_request_id then
         core.request.set_header(ctx, "Request-Id", ctx.trace_guard_request_id)
+    end
+
+    -- skywalking 插件把所有上游都记为 "upstream service"，OAP 会把全部流量算到同一个后端上。
+    -- 换成 APISIX 的服务名（Ingress Controller 为每条 Ingress 路径生成一个），并重写 sw8
+    local peer = ctx.service_name or ctx.route_name
+    if peer and ngx.ctx.exitSpan then
+        require("skywalking.tracer"):inject(ngx.ctx.exitSpan, peer)
     end
 end
 

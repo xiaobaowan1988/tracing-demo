@@ -7,7 +7,8 @@ CHART=https://github.com/apache/apisix-helm-chart/releases/download/apisix-3.1.0
 
 kubectl create namespace $NS --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n $NS create configmap trace-guard --from-file="$DIR/plugin/apisix/trace-guard.lua" --dry-run=client -o yaml | kubectl apply -f -
-helm upgrade --install apisix "$CHART" -n $NS -f "$DIR/deploy/apisix/values.yaml" "$@" >/dev/null
+helm upgrade --install apisix "$CHART" -n $NS -f "$DIR/deploy/apisix/values.yaml" \
+  --set-string "podAnnotations.trace-guard=$(md5sum < "$DIR/plugin/apisix/trace-guard.lua" | cut -c1-32)" "$@" >/dev/null   # 插件变化时重建 Pod
 
 # APISIX 没有默认证书，演示用自签名证书
 if ! kubectl -n demo get secret apisix-demo-tls >/dev/null 2>&1; then
