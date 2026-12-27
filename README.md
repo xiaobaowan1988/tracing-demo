@@ -29,6 +29,25 @@ python3 $APM_DEMO/tracing/order_trace.py 12 \
   --oap http://$(kubectl -n skywalking get svc skywalking-oap -o jsonpath='{.spec.clusterIP}'):12800/graphql
 ```
 
+## 分支覆盖率（测试环境）
+
+trace 能看到走了哪些方法，看不到方法里的 `if` 走了哪边。`scripts/coverage.py` 用 JaCoCo 统计总分支、已走、未走，并列出没走全的行：
+
+```bash
+export APM_DEMO=/path/to/apm-demo
+./scripts/coverage.py on               # 业务服务挂上 JaCoCo，重启一次
+./scripts/coverage.py report --reset   # 清零
+#  …… 跑一个测试场景 ……
+./scripts/coverage.py report           # 只统计这个场景，不需要重启
+./scripts/coverage.py engine           # 撮合引擎：在临时 Pod 里重放它的输入来统计
+./scripts/coverage.py off              # 卸下，重启一次
+```
+
+- 业务服务上 JaCoCo 写在 SkyWalking agent 的前面。两者改写同一批类，这个顺序实测数据正确，反过来没有测过。
+- 统计的是一段时间内所有请求的总和，不能对应到某一条 trace。要看单个场景，先清零，并保证期间没有其他流量。
+- 数据在内存里，Pod 重启就清空，重启前要先导出。`tcpserver` 没有认证，所以只监听 localhost，由脚本通过 `kubectl port-forward` 连接。
+- 引擎从头重放全部输入，日志被清理过就不能用；快照恢复这类不由输入触发的代码不会被统计为已走。
+
 `install-k8s.sh` 面向没有 systemd 的沙箱，正常主机请按官方文档安装。
 接入已有集群时只需要 `plugin/apisix/` 和 `deploy/apisix/`，把其中的 OAP 地址换成自己的。
 
