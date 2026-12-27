@@ -7,6 +7,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: banyandb, namespace: skywalking }
 spec:
+  strategy: { type: Recreate }
   selector: { matchLabels: { app: banyandb } }
   template:
     metadata: { labels: { app: banyandb } }
@@ -14,8 +15,9 @@ spec:
       enableServiceLinks: false
       containers:
         - name: banyandb
-          image: apache/skywalking-banyandb:0.10.2
-          args: [standalone, --stream-root-path=/data/stream, --measure-root-path=/data/measure]
+          image: apache/skywalking-banyandb:0.12.0
+          # 所有目录都要在数据卷上。漏掉的会写进容器的 /tmp，容器一重启表结构就没了，OAP 无法读写
+          args: [standalone, --stream-root-path=/data, --measure-root-path=/data, --trace-root-path=/data, --property-root-path=/data, --schema-server-root-path=/data]
           ports: [{ containerPort: 17912 }]
           readinessProbe: { tcpSocket: { port: 17912 }, periodSeconds: 5 }
           volumeMounts: [{ name: data, mountPath: /data }]
@@ -32,6 +34,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: skywalking-oap, namespace: skywalking }
 spec:
+  strategy: { type: Recreate }      # 升级时不能让新旧版本同时运行
   selector: { matchLabels: { app: skywalking-oap } }
   template:
     metadata: { labels: { app: skywalking-oap } }
@@ -39,7 +42,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: oap
-          image: apache/skywalking-oap-server:10.4.0
+          image: apache/skywalking-oap-server:11.1.0
           env:
             - { name: SW_STORAGE, value: banyandb }
             - { name: SW_STORAGE_BANYANDB_TARGETS, value: "banyandb:17912" }
