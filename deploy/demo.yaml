@@ -119,6 +119,8 @@ data:
   SW_PLUGIN_LETTUCE_TRACE_REDIS_PARAMETERS: "true"
   SW_PLUGIN_VALUELOG_AERON_DECODER: com.example.apm.decoder.ProtocolDecoder
   SW_PLUGIN_AERON_HANDOFF_CLASSES: "com.example.apm.common.ClusterGateway$Request"
+  # 要显示在 trace 里的业务类。各服务共用这一份，不存在的类会被忽略
+  SW_PLUGIN_BUSINESS_CLASSES: com.example.apm.order.OrderService,com.example.apm.order.OrderRepository,com.example.apm.strategygateway.TradeListener
 ---
 apiVersion: apps/v1
 kind: Deployment
