@@ -22,6 +22,13 @@ export APM_DEMO=/path/to/apm-demo      # 先在里面执行 mvn install 和 mvn 
 ./scripts/verify.sh                    # 22 项验收
 ```
 
+按订单号查一笔订单的下单和全部成交（包括挂单后来被别人吃掉的）：
+
+```bash
+python3 $APM_DEMO/tracing/order_trace.py 12 \
+  --oap http://$(kubectl -n skywalking get svc skywalking-oap -o jsonpath='{.spec.clusterIP}'):12800/graphql
+```
+
 `install-k8s.sh` 面向没有 systemd 的沙箱，正常主机请按官方文档安装。
 接入已有集群时只需要 `plugin/apisix/` 和 `deploy/apisix/`，把其中的 OAP 地址换成自己的。
 

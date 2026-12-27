@@ -48,6 +48,8 @@ spec:
             - { name: SW_STORAGE_BANYANDB_TARGETS, value: "banyandb:17912" }
             # 默认 70。撮合集群 3 个节点的地址拼起来有 143 个字符，被截断后对不上，拓扑图里这条边就没有客户端侧指标
             - { name: SW_SERVICE_NAME_MAX_LENGTH, value: "200" }
+            # 默认的几个，加上 order.id：界面和 order_trace.py 按订单号查 trace 用
+            - { name: SW_SEARCHABLE_TAG_KEYS, value: "http.method,http.status_code,rpc.status_code,db.type,db.instance,mq.queue,mq.topic,mq.broker,order.id" }
             - { name: JAVA_OPTS, value: "-Xms1g -Xmx1g" }
           ports: [{ containerPort: 11800 }, { containerPort: 12800 }]
           readinessProbe: { tcpSocket: { port: 12800 }, periodSeconds: 5 }
