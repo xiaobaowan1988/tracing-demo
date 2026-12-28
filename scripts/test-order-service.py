@@ -272,8 +272,10 @@ def test_default_source():
     place("SELL", 1)
     taker = place("BUY", 1, source=None)
     check("没有 source：按 USER 处理", tick(taker["trades"][0]["tradeId"]), f"{PRICE} USER")
-    # USER 的成交可能触发策略下单，等它挂出来再清掉
-    time.sleep(3)
+    # 价格偏离均价 1% 以上时，USER 的成交会触发策略下单。等它挂出来再清掉，否则会抢走后面用例的挂单
+    follow_up = f"SELECT status FROM orders WHERE client_order_id = 'strategy-{taker['trades'][0]['tradeId']}'"
+    wait_for(lambda: sql(follow_up), 30)
+    time.sleep(1)
     drain()
 
 
