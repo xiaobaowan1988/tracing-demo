@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -207,9 +208,10 @@ def dump(pod, target, reset):
 @contextlib.contextmanager
 def injected(service, rules, pod=None):
     """在运行中的服务里临时加载 Byteman 规则，结束后卸载。只改内存，不改源代码和 jar。"""
-    path = os.path.join(WORK, "injected.btm")
-    with open(path, "w", encoding="utf-8") as file:
+    # 可能嵌套使用，每次用不同的文件
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".btm", dir=WORK, delete=False) as file:
         file.write(rules)
+    path = file.name
     if pod is None:
         pod, = running_pods(service)
 
@@ -228,7 +230,10 @@ def injected(service, rules, pod=None):
             raise RuntimeError(f"有规则没有生效：\n{submit('-l')}")
         yield
     finally:
-        submit("-u", path)
+        try:
+            submit("-u", path)
+        finally:
+            os.remove(path)
 
 
 def unpack(app_jar, own, common):
