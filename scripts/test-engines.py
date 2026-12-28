@@ -193,6 +193,13 @@ def test_kafka_messages():
     send_to_kafka(broken)
     settle()
     check("不是 JSON、交易对不存在的消息：马上转到 trades-dlt，不影响后面的", dead_letters()[len(dead):], ["{oops", broken])
+
+    dead = dead_letters()
+    # 引擎会发出价格为 0 的信号，订单服务按参数不对拒绝
+    refused = json.dumps({**message, "tradeId": message["tradeId"] + 20_000_000, "price": 0})
+    send_to_kafka(refused)
+    settle()
+    check("订单服务认为参数不对：重试没有用，马上转到 trades-dlt，不堵住后面的", dead_letters()[len(dead):], [refused])
     cancel_out(first)
     settle()
 
@@ -231,6 +238,16 @@ def test_order_rejected():
                                       len(strategy_order(source)), counted), (1, 1, 1))
     t.wait_for(lambda: t.sql(f"SELECT status FROM orders WHERE client_order_id = 'strategy-{source}'") == [["NEW"]], 40)
     check("  对账程序随后更正了状态", t.sql(f"SELECT status FROM orders WHERE client_order_id = 'strategy-{source}'"), [["NEW"]])
+    cancel_out(source)
+    settle()
+
+    print("同上，但返回的 504 里没有订单号（例如来自中间的代理）：")
+    before = gateway_log().count("duplicate clientOrderId")
+    with coverage.injected("order-service", t.rule(
+            "no order id", "CLASS org.springframework.http.ProblemDetail\nMETHOD setProperty\nAT ENTRY", "RETURN")):
+        source, counted = signal_while(average, lambda: t.frozen(engines), 8)
+    check("不能确定有没有下单，所以重试，被当作重复拒绝后结束，只有一笔订单",
+          (gateway_log().count("duplicate clientOrderId") - before, len(strategy_order(source)), counted), (1, 1, 1))
     cancel_out(source)
 
 
