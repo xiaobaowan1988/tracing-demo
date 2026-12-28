@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 import coverage
 
 NAMESPACE, SYMBOL, PRICE = "demo", "ETH-USDT", 3000
-failures, questions, traces = [], [], []
+failures, questions, traces, unpublished = [], [], [], []
 
 # 调用链上的 span
 API, PLACE, INSERT = "POST:/api/orders", "OrderService.place", "OrderService.insert"
@@ -143,6 +143,7 @@ def test_validation():
         "价格为 0": {"price": 0}, "价格为负": {"price": -1}, "数量为 0": {"qty": 0}, "数量为负": {"qty": -1},
         "clientOrderId 超过 64 个字符": {"clientOrderId": (uuid.uuid4().hex * 3)[:65]},
         "交易对不存在": {"symbol": "XXX-USDT"}, "没有交易对": {"symbol": None}, "side 不是 BUY/SELL": {"side": "HOLD"},
+        "source 超过 64 个字符": {"source": "x" * 65},
     }.items():
         body = {**request("BUY", 1), **change}
         trace = expect_trace(name, [API], [INSERT, *MATCHING])
@@ -272,6 +273,8 @@ def test_default_source():
     place("SELL", 1)
     taker = place("BUY", 1, source=None)
     check("没有 source：按 USER 处理", tick(taker["trades"][0]["tradeId"]), f"{PRICE} USER")
+    check("  数据库也记为 USER", source_of(taker["orderId"]), "USER")
+    check("source 原样存进数据库", source_of(place("BUY", 1, 1, source="x" * 64)["orderId"]), "x" * 64)
     # 价格偏离均价 1% 以上时，USER 的成交会触发策略下单。等它挂出来再清掉，否则会抢走后面用例的挂单
     follow_up = f"SELECT status FROM orders WHERE client_order_id = 'strategy-{taker['trades'][0]['tradeId']}'"
     wait_for(lambda: sql(follow_up), 30)
@@ -412,8 +415,18 @@ def test_serialization_failure():
     check("数据库里的成交是完整的", (state(order_id), state(maker["orderId"]), trades_of(order_id)),
           (("FILLED", 0), ("FILLED", 0), 1))
     trade_id = sql(f"SELECT id FROM trades WHERE taker_order_id = {order_id}")[0][0]
-    if not tick(trade_id, 5):
-        question(f"订单 {order_id} 已经成交并落库，但用户看到 500，成交 {trade_id} 没有发给策略服务，代码里没有补发")
+    check("这时策略服务收不到这笔成交", tick(trade_id, 5), "")
+    unpublished.append((trade_id, time.time()))
+
+
+def check_republished():
+    """没发到 Kafka 的成交要等 4 分钟才补发，所以放在最后核对。"""
+    print("没发出去的成交消息，由对账程序补发：")
+    for trade_id, since in unpublished:
+        check(f"成交 {trade_id} 最后送到了策略服务", tick(trade_id, max(10, since + 300 - time.time())),
+              f"{PRICE} STRATEGY")
+        check("  有补发记录", sql(f"SELECT COUNT(*) FROM reconciler_repairs WHERE type = 'message' AND target_id = {trade_id}"),
+              [["1"]])
 
 
 def test_call_failures():
@@ -520,6 +533,10 @@ def order_id_of(body):
     return int(sql(f"SELECT id FROM orders WHERE client_order_id = '{body['clientOrderId']}'")[0][0])
 
 
+def source_of(order_id):
+    return sql(f"SELECT source FROM orders WHERE id = {order_id}")[0][0]
+
+
 def trades_of(order_id):
     return int(sql(f"SELECT COUNT(*) FROM trades WHERE taker_order_id = {order_id}")[0][0])
 
@@ -562,6 +579,8 @@ def main():
         test()
     drain()
     check_traces()
+    if unpublished:
+        check_republished()
     print(f"\n失败 {len(failures)} 项，待确认 {len(questions)} 项")
     sys.exit(bool(failures))
 

@@ -74,8 +74,8 @@ export APM_DEMO=/path/to/apm-demo
 跑完后 `order-service` 自己的代码，分支和行全部走过。报告里只剩公共模块 `Protocol` 中引擎和策略服务使用的编码方法。
 
 规则不明确的地方不判对错，列为“待确认”。目前都是同一类问题：引擎已经收到或成交了订单，后面的步骤失败，数据库或策略服务没有跟上，
-`order-service` 自己不会补，MySQL 由下面的对账程序补，Kafka 没有补发；另外重连等待时线程被中断后，`order-service` 只有重启才能恢复。
-需要 `apm-demo` 的 `claude/reconciler-repair` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
+`order-service` 自己不会补，MySQL 和 Kafka 都由下面的对账程序补；另外重连等待时线程被中断后，`order-service` 只有重启才能恢复。
+需要 `apm-demo` 的 `claude/reconciler-kafka` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 
@@ -88,7 +88,7 @@ export APM_DEMO=/path/to/apm-demo
 ```bash
 kubectl -n demo port-forward svc/reconciler 8083 &
 curl -s localhost:8083 | jq .differences      # 当前的差异；同时写在 reconciler 的日志里
-./scripts/test-reconciler.py                  # 制造真实的不一致，核对报告和补写，约 8 分钟，期间不能正常下单
+./scripts/test-reconciler.py                  # 制造真实的不一致，核对报告、补写和补发，约 14 分钟，期间不能正常下单
 ```
 
 每条差异里，`expected` 是按引擎日志应该有的，`actual` 是数据库里的，`null` 表示没有：
@@ -111,8 +111,20 @@ curl -s localhost:8083 | jq .differences      # 当前的差异；同时写在 r
 - 核对无误的内容不会再查。之后被改动的，要重启 `reconciler` 从头核对才能发现。
 - 重放用的撮合代码来自构建时的 `matching-engine`，必须与线上的引擎同一个版本。日志被清理过就不能从头重放，会停止并报错。
 - 数据在节点的 `/var/lib/demo-data`。引擎和 MySQL 要么都保留，要么都清空，只清一边会对不上。
-- 不补发 Kafka 消息，也不更新 Redis 最新价：补上的成交，下游服务收不到。
+- 不更新 Redis 最新价，下一笔成交会覆盖它。
 - 引擎和 MySQL 都清空后，补写会从头开始；只有一边清空则会停止。
+
+### 补发 Kafka
+
+成交 4 分钟后还不在 `trades` 主题里，就补发，并带上 `"replayed": true`。等这么久是因为 `order-service` 自己可能还在重试，最长约 3 分钟。
+`strategy-gateway` 收到补发的成交只存行情，不据此下单。接口的 `kafka.missing` 是还没补上的，补发记录在 `reconciler_repairs` 里，`type` 是 `message`。
+
+- 只补数据库里已经有的成交，保证下游收到消息时能查到。`source` 取自 `orders.source`，升级前的订单没有记录，写 `UNKNOWN`。
+- 确认发到哪一笔，记在 `reconciler_published` 表里，之前的不再核对，所以消息过期或主题被清空都不会把旧成交重发一遍。
+  第一次启用时从当时最新的成交算起，更早丢的消息不补。
+- 极端情况下可能重复发送，其他消费者要按 `tradeId` 去重，并自己决定怎么处理 `replayed`。
+- 只保证消息到了 Kafka，不管消费者有没有处理成功。
+- 升级顺序：先给数据库加列（`deploy.sh` 会执行 `docker/mysql-upgrade.sql`），再升级 `order-service` 和 `strategy-gateway`，最后是 `reconciler`。
 
 ## 入口网关
 

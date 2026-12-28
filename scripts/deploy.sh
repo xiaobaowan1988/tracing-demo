@@ -4,6 +4,10 @@ set -euo pipefail
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 APM_DEMO=${APM_DEMO:?apm-demo 仓库的路径}
 
+# 已经有数据库时，先补上新增的列，再升级服务
+if kubectl -n demo get deploy mysql >/dev/null 2>&1; then
+  kubectl -n demo exec -i deploy/mysql -- mysql -uexchange -pexchange exchange < "$APM_DEMO/docker/mysql-upgrade.sql"
+fi
 kubectl apply -f "$DIR/deploy/storage.yaml"
 kubectl apply -f "$DIR/deploy/skywalking.yaml" -f "$DIR/deploy/demo.yaml"
 kubectl -n demo create configmap mysql-init --from-file=init.sql="$APM_DEMO/docker/mysql-init.sql" --dry-run=client -o yaml | kubectl apply -f -

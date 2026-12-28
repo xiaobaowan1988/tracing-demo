@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""对账程序和持久卷的集群测试。只用于测试环境，在集群节点上用 root 运行，约 8 分钟，期间不能正常下单。
+"""对账程序和持久卷的集群测试。只用于测试环境，在集群节点上用 root 运行，约 14 分钟，期间不能正常下单。
+加参数 kafka 只跑 Kafka 补发的部分，约 6 分钟。
 
 先关掉补写（REPAIR=false），制造真实的不一致，核对是否一项不多、一项不少地报告出来；再打开补写，核对修好的结果，
 以及不该写的时候没有写。结束后恢复成 deploy/demo.yaml 里的设置。
@@ -9,6 +10,7 @@ import importlib.util
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 import urllib.request
@@ -139,7 +141,8 @@ def snapshot():
 
 
 def repairs(after=0):
-    return [tuple(row) for row in t.sql(f"SELECT type, target_id FROM reconciler_repairs WHERE id > {after} ORDER BY id")]
+    return [tuple(row) for row in t.sql(f"SELECT type, target_id FROM reconciler_repairs "
+                                     f"WHERE id > {after} AND type <> 'message' ORDER BY id")]
 
 
 def last_repair():
@@ -231,6 +234,7 @@ def test_crash():
           ([[[str(maker["orderId"]), str(PRICE), "2"]]] * 20, ("FILLED", 0)))
     check("所有订单：成交量 + 剩余量 = 下单量", balanced(), [])
     t.kubectl("scale", "deployment/reconciler", "--replicas=1")
+    return [int(row[0]) for row in t.sql(f"SELECT id FROM trades WHERE maker_order_id = {maker['orderId']}")]
 
 
 def test_replaced_log():
@@ -251,6 +255,112 @@ def test_replaced_log():
     check("恢复后继续处理", t.state(order_id), ("REJECTED", 1))
 
 
+def messages():
+    """Kafka 里现有的全部成交消息，按成交号分组。"""
+    def tool(name, *arguments):
+        return t.kubectl("exec", "deploy/kafka", "--", f"/opt/kafka/bin/{name}.sh", "--bootstrap-server",
+                         "localhost:9092", "--topic", "trades", *arguments).splitlines()
+
+    found = {}
+    for partition, end in (line.split(":")[1:] for line in tool("kafka-get-offsets")):
+        lines = tool("kafka-console-consumer", "--partition", partition, "--offset", "earliest",
+                     "--max-messages", end, "--timeout-ms", "30000") if int(end) else []
+        # 没读全就不能说“没有”
+        if len(lines) != int(end):
+            raise AssertionError(f"Kafka 分区 {partition} 有 {end} 条，只读到 {len(lines)} 条")
+        for message in map(json.loads, lines):
+            found.setdefault(message["tradeId"], []).append(message)
+    return found
+
+
+def stored(trade_ids):
+    """策略服务存下来的行情里，标记为补发的成交号。"""
+    output = t.kubectl("exec", "deploy/mongo", "--", "mongosh", "--quiet", "strategy", "--eval",
+                       f"db.trade_ticks.find({{_id: {{$in: {list(trade_ids)}}}, replayed: true}}).forEach(d => print(Number(d._id)))")
+    return {int(line) for line in output.split()}
+
+
+def signals(trade_ids):
+    """策略服务根据这些成交下的单。"""
+    names = ", ".join(f"'strategy-{i}'" for i in trade_ids)
+    return t.sql(f"SELECT client_order_id FROM orders WHERE client_order_id IN ({names})")
+
+
+def test_kafka(crashed):
+    """crashed 是之前写库失败的成交，它们也没有发到 Kafka。"""
+    print("Kafka 停机 2 分多钟，数据也被清空：")
+    t.drain()
+    t.place("SELL", 1)
+    control = t.place("BUY", 1, source=None)["trades"][0]["tradeId"]
+    t.wait_for(lambda: signals([control]), 30)
+    check("对照：正常送到的成交会触发策略下单", len(signals([control])), 1)
+    time.sleep(1)
+    t.drain()
+    time.sleep(5)
+    t.place("SELL", 22)
+    t.kubectl("scale", "deployment/kafka", "--replicas=0")
+    try:
+        t.kubectl("wait", "--for=delete", "pod", "-l", "app=kafka", "--timeout=60s")
+        with ThreadPoolExecutor(10) as pool:
+            takers = list(pool.map(lambda i: t.place("BUY", 1, source=None if i % 2 else "STRATEGY"), range(20)))
+        started = time.time()
+        lost = {r["trades"][0]["tradeId"]: "USER" if i % 2 else "STRATEGY" for i, r in enumerate(takers)}
+        check("20 笔订单都正常返回：用户不知道消息没发出去", len(lost), 20)
+        # 这一笔同时丢了数据库和 Kafka
+        body = t.request("BUY", 1, source=None)
+        with t.frozen(t.engine_processes().values()):
+            check("再加一笔撮合超时的：返回 504", t.http("POST", body=body)[0], 504)
+        timed_out = t.order_id_of(body)
+        t.wait_for(lambda: t.state(timed_out) == ("FILLED", 0), 40)
+        check("Kafka 停机不影响补写 MySQL", (t.state(timed_out), bool(report()["kafka"]["error"])),
+              (("FILLED", 0), True))
+        lost[int(t.sql(f"SELECT id FROM trades WHERE taker_order_id = {timed_out}")[0][0])] = "USER"
+        # order-service 重试 120 秒后放弃，这时消息才真的丢了
+        time.sleep(max(0, started + 130 - time.time()))
+    finally:
+        t.kubectl("scale", "deployment/kafka", "--replicas=1")
+        t.kubectl("rollout", "status", "deployment/kafka", "--timeout=120s")
+    normal = t.place("BUY", 1)["trades"][0]["tradeId"]
+    if crashed:
+        t.wait_for(lambda: set(crashed) <= messages().keys(), 60)
+        audited = {int(r[0]) for r in t.sql("SELECT target_id FROM reconciler_repairs WHERE type = 'message'")}
+        check("之前写库失败的 20 笔也补发了，每笔都有记录", (set(crashed) <= messages().keys(), set(crashed) <= audited),
+              (True, True))
+    set_repair(False)
+    t.wait_for(lambda: len(report().get("kafka", {}).get("missing", [])) == len(lost), 200)
+    time.sleep(3)
+    check("只报告时：查出全部 21 笔，不多不少", {m["id"] for m in report()["kafka"]["missing"]}, lost.keys())
+    found = messages()
+    check("  没有发送", found.keys() & lost.keys(), set())
+    before = len(found)
+
+    print("两个对账程序一起补发，刚发出、还没记录就被杀：")
+    lock = subprocess.Popen(["kubectl", "-n", t.NAMESPACE, "exec", "deploy/mysql", "--", "mysql", "-uexchange",
+                             "-pexchange", "exchange", "-e", "LOCK TABLES reconciler_repairs READ; SELECT SLEEP(120)"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    # 记录表锁住了，对账程序发完消息会停在写记录这一步
+    set_repair(True, 2)
+    t.wait_for(lambda: len(messages()) >= before + len(lost), 80)
+    recorded = t.sql(f"SELECT COUNT(*) FROM reconciler_repairs WHERE type = 'message' AND target_id IN ({', '.join(map(str, lost))})")
+    check("消息已经发出，记录还没写", (recorded, lock.poll()), ([["0"]], None))
+    t.kubectl("delete", "pod", "-l", "app=reconciler", "--force", "--grace-period=0")
+    lock.wait()
+    t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
+    t.wait_for(lambda: report().get("caughtUp") and not report()["kafka"]["missing"], 60)
+    time.sleep(10)
+    found = messages()
+    check("21 笔都补上，每笔只发一次", {i: len(found.get(i, [])) for i in lost}, dict.fromkeys(lost, 1))
+    check("  带补发标记，来源正确", {i: (found[i][0].get("replayed"), found[i][0]["source"]) for i in lost if i in found},
+          {i: (True, source) for i, source in lost.items()})
+    check("正常送到的没有重复发送", (len(found[normal]), "replayed" in found[normal][0]), (1, False))
+    check("Kafka 数据被清空后，以前发过的没有再发", control in found, False)
+    t.wait_for(lambda: stored(lost) == lost.keys(), 30)
+    check("策略服务存下了补发的行情", stored(lost), lost.keys())
+    check("  没有据此下单", signals(lost), [])
+    t.kubectl("scale", "deployment/reconciler", "--replicas=1")
+
+
 def main():
     t.BASE = f"http://{t.cluster_ip(t.NAMESPACE, 'order-service')}:8081/api/orders"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -260,16 +370,20 @@ def main():
     t.wait_for(lambda: report().get("caughtUp") and not differences(), 100)
     check("开始前没有差异", differences(settle()), {})
     try:
-        set_repair(False)
-        t.wait_for(lambda: report().get("caughtUp"), 60)
-        test_clean(set())
-        timed_out = test_timeout(set())
-        changed_trade, lost_ids = test_restart(differences().keys())
-        test_halt(changed_trade)
-        test_repair(timed_out, changed_trade, lost_ids)
-        test_wrong_status()
-        test_crash()
-        test_replaced_log()
+        if sys.argv[1:] == ["kafka"]:
+            test_kafka([])
+        else:
+            set_repair(False)
+            t.wait_for(lambda: report().get("caughtUp"), 60)
+            test_clean(set())
+            timed_out = test_timeout(set())
+            changed_trade, lost_ids = test_restart(differences().keys())
+            test_halt(changed_trade)
+            test_repair(timed_out, changed_trade, lost_ids)
+            test_wrong_status()
+            crashed = test_crash()
+            test_replaced_log()
+            test_kafka(crashed)
     finally:
         set_repair(True)
     t.drain()
