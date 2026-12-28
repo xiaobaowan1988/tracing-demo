@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """统计业务代码的分支：总共多少、走过多少、哪些行没执行过。只用于测试环境。
 
-  coverage.py on [--inject]       给业务服务挂上 JaCoCo（会重启一次）；--inject 再挂上 Byteman，供测试脚本注入故障
+  coverage.py on [--inject]       给业务服务和引擎挂上 JaCoCo（会重启一次）；--inject 再挂上 Byteman，供测试脚本注入故障
   coverage.py report [--reset]    随时导出报告，不重启；--reset 导出后清零，用来单独统计下一个场景
   coverage.py off                 卸下 JaCoCo（会重启一次）
   coverage.py engine [节点]       撮合引擎：在临时 Pod 里重放它收到过的全部输入来统计，不碰引擎进程
@@ -11,6 +11,7 @@ JaCoCo 默认从 Maven 中央仓库下载，可以用 MAVEN_REPO 改成内部仓
 """
 import argparse
 import contextlib
+import glob
 import hashlib
 import json
 import os
@@ -21,9 +22,14 @@ import sys
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 NAMESPACE = "demo"
-SERVICES = ["order-service", "strategy-gateway"]
+# 名字 -> 工作负载。容器名、app 标签与工作负载同名；引擎没有挂 SkyWalking agent
+SERVICES = {"order-service": "deployment/order-service", "strategy-gateway": "deployment/strategy-gateway",
+            "matching-engine": "statefulset/matching", "strategy-engine": "statefulset/strategy"}
+ENGINES = {"matching-engine": "com.example.apm.matching.MatchingEngine",
+           "strategy-engine": "com.example.apm.strategy.StrategyEngine"}
 MAVEN = os.environ.get("MAVEN_REPO", "https://repo1.maven.org/maven2").rstrip("/")
 JARS = {
     "org/jacoco/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar":
@@ -47,7 +53,7 @@ INJECT_PORT = 9091
 INJECT = f"-javaagent:/byteman/byteman.jar=listener:true,address:127.0.0.1,port:{INJECT_PORT}"
 # 停机时 JaCoCo 的端口已经关闭，由测试脚本把那时的数据写到这里
 SAVED = "/coverage"
-ENGINE_ONLY = ("com/example/apm/common/AbstractEngine", "com/example/apm/common/ClusterNode")
+FAIL_LOAD = f"{SAVED}/fail-load"
 SKYWALKING = "-javaagent:/skywalking/agent/skywalking-agent.jar"
 
 
@@ -73,55 +79,91 @@ def jar(location):
     return path
 
 
+def app_of(service):
+    return SERVICES[service].split("/")[1]
+
+
 def patch(service, spec):
-    kubectl("patch", "deployment", service, "--type=strategic", "-p", json.dumps({"spec": {"template": {"spec": spec}}}))
+    kubectl("patch", SERVICES[service], "--type=strategic", "-p", json.dumps({"spec": {"template": {"spec": spec}}}))
+
+
+def save_rule(name, location, prefix):
+    """执行到 location 时，把当时的覆盖率写成文件。"""
+    return (f"RULE {name}\n{location}\n"
+            f'BIND out:java.io.FileOutputStream = new java.io.FileOutputStream("{SAVED}/{prefix}-" + System.nanoTime() + ".exec")\n'
+            "IF TRUE\nDO out.write(org.jacoco.agent.rt.RT.getAgent().getExecutionData(false)); out.close()\nENDRULE\n")
+
+
+def startup_rules():
+    """这些方法在启动时就执行了，运行中再注入来不及，所以随 JVM 启动加载。"""
+    save = "".join(save_rule(f"{name} {at}", f"CLASS {main}\nMETHOD main\nAT {at}", "exit")
+                   for name, main in ENGINES.items() for at in ("EXIT", "EXCEPTION EXIT"))
+    # 平时不起作用。测试脚本建了 FAIL_LOAD 文件后，下一次启动读快照时会像连接中断一样，只生效一次
+    start = "CLASS com.example.apm.common.AbstractEngine\nMETHOD onStart\n"
+    return save + (
+        f'RULE arm\n{start}AT ENTRY\nIF new java.io.File("{FAIL_LOAD}").delete()\nDO flag("load")\nENDRULE\n'
+        f'RULE nothing read\n{start}AFTER WRITE $fragments\nIF flagged("load")\nDO $fragments = 0\nENDRULE\n'
+        f'RULE closed\n{start}AFTER INVOKE io.aeron.Image.isClosed\nIF flagged("load")\nDO $! = true\nENDRULE\n')
 
 
 def wait(services):
     for service in services:
-        run("kubectl", "-n", NAMESPACE, "rollout", "status", f"deployment/{service}", "--timeout=300s")
+        run("kubectl", "-n", NAMESPACE, "rollout", "status", SERVICES[service], "--timeout=300s")
 
 
-def config_map(name, file, location):
-    config = kubectl("create", "configmap", name, f"--from-file={file}={jar(location)}", "--dry-run=client", "-o", "json")
+def config_map(name, files):
+    config = kubectl("create", "configmap", name, *(f"--from-file={k}={v}" for k, v in files.items()),
+                     "--dry-run=client", "-o", "json")
     run("kubectl", "-n", NAMESPACE, "apply", "--server-side", "--force-conflicts", "-f", "-", input=config,
         stdout=subprocess.DEVNULL)
 
 
 def on(services, inject):
-    config_map("jacoco", "jacocoagent.jar", JACOCO_AGENT)
-    options, mounts = f"{JACOCO} {SKYWALKING}", [{"name": "jacoco", "mountPath": "/jacoco", "readOnly": True}]
-    volumes = [{"name": "jacoco", "configMap": {"name": "jacoco"}}]
+    config_map("jacoco", {"jacocoagent.jar": jar(JACOCO_AGENT)})
     if inject:
-        config_map("byteman", "byteman.jar", BYTEMAN)
-        options += f" {INJECT}"
-        mounts += [{"name": "byteman", "mountPath": "/byteman", "readOnly": True},
-                   {"name": "coverage", "mountPath": SAVED}]
-        volumes += [{"name": "byteman", "configMap": {"name": "byteman"}}, {"name": "coverage", "emptyDir": {}}]
+        script = os.path.join(WORK, "startup.btm")
+        with open(script, "w", encoding="utf-8") as file:
+            file.write(startup_rules())
+        config_map("byteman", {"byteman.jar": jar(BYTEMAN), "startup.btm": script})
     for service in services:
-        patch(service, {
-            "containers": [{
-                "name": service,
-                "env": [{"name": "JAVA_TOOL_OPTIONS", "value": options}],
-                "volumeMounts": mounts}],
-            "volumes": volumes})
+        engine = service in ENGINES
+        options = JACOCO if engine else f"{JACOCO} {SKYWALKING}"
+        mounts = [{"name": "jacoco", "mountPath": "/jacoco", "readOnly": True}]
+        volumes = [{"name": "jacoco", "configMap": {"name": "jacoco"}}]
+        if inject:
+            options += f" {INJECT}" + (",script:/byteman/startup.btm" if engine else "")
+            mounts += [{"name": "byteman", "mountPath": "/byteman", "readOnly": True},
+                       {"name": "coverage", "mountPath": SAVED}]
+            volumes += [{"name": "byteman", "configMap": {"name": "byteman"}}, {"name": "coverage", "emptyDir": {}}]
+        if service == "strategy-engine":
+            # 它没有持久卷，容器一重启数据就没了，测不了从快照恢复
+            mounts.append({"name": "engine-data", "mountPath": "/app/cluster-data"})
+            volumes.append({"name": "engine-data", "emptyDir": {}})
+        patch(service, {"containers": [{"name": app_of(service), "volumeMounts": mounts,
+                                        "env": [{"name": "JAVA_TOOL_OPTIONS", "value": options}]}],
+                        "volumes": volumes})
     wait(services)
 
 
 def off(services):
     for service in services:
+        paths, volumes = ["/jacoco", "/byteman", SAVED], ["jacoco", "byteman", "coverage"]
+        if service == "strategy-engine":
+            paths.append("/app/cluster-data")
+            volumes.append("engine-data")
         patch(service, {
             "containers": [{
-                "name": service,
+                "name": app_of(service),
                 "env": [{"name": "JAVA_TOOL_OPTIONS", "$patch": "delete"}],
-                "volumeMounts": [{"mountPath": p, "$patch": "delete"} for p in ("/jacoco", "/byteman", SAVED)]}],
-            "volumes": [{"name": n, "$patch": "delete"} for n in ("jacoco", "byteman", "coverage")]})
+                "volumeMounts": [{"mountPath": p, "$patch": "delete"} for p in paths]}],
+            "volumes": [{"name": n, "$patch": "delete"} for n in volumes]})
     wait(services)
-    kubectl("delete", "configmap", "jacoco", "byteman", "--ignore-not-found")
+    if set(services) == set(SERVICES):
+        kubectl("delete", "configmap", "jacoco", "byteman", "--ignore-not-found")
 
 
 def running_pods(service):
-    pods = json.loads(kubectl("get", "pods", "-l", f"app={service}", "-o", "json"))["items"]
+    pods = json.loads(kubectl("get", "pods", "-l", f"app={app_of(service)}", "-o", "json"))["items"]
     return [p["metadata"]["name"] for p in pods
             if p["status"]["phase"] == "Running" and "deletionTimestamp" not in p["metadata"]]
 
@@ -152,12 +194,13 @@ def dump(pod, target, reset):
 
 
 @contextlib.contextmanager
-def injected(service, rules):
+def injected(service, rules, pod=None):
     """在运行中的服务里临时加载 Byteman 规则，结束后卸载。只改内存，不改源代码和 jar。"""
     path = os.path.join(WORK, "injected.btm")
     with open(path, "w", encoding="utf-8") as file:
         file.write(rules)
-    pod, = running_pods(service)
+    if pod is None:
+        pod, = running_pods(service)
 
     def submit(*action):
         with forwarded(pod, INJECT_PORT) as port:
@@ -177,19 +220,15 @@ def injected(service, rules):
         submit("-u", path)
 
 
-def unpack(app_jar, target, skip=()):
-    """只取业务自己的类。必须来自正在运行的那个 jar：JaCoCo 按字节码的校验和匹配，重新编译的可能对不上。"""
+def unpack(app_jar, own, common):
+    """取出业务自己的类和公共模块。必须来自正在运行的那个 jar：JaCoCo 按字节码的校验和匹配，重新编译的可能对不上。"""
     with zipfile.ZipFile(app_jar) as archive:
         for name in archive.namelist():
-            if name.startswith("BOOT-INF/classes/com/example/apm/") and name.endswith(".class") \
-                    and not os.path.basename(name).startswith(skip):
-                archive.extract(name, target)
-            elif name.startswith("BOOT-INF/lib/common-"):
-                archive.extract(name, target)
-                with zipfile.ZipFile(os.path.join(target, name)) as common:
-                    # 引擎的基类也在公共模块里，业务服务不会用到
-                    common.extractall(target, [n for n in common.namelist() if not n.startswith(ENGINE_ONLY)])
-                os.remove(os.path.join(target, name))
+            if name.startswith("BOOT-INF/classes/com/example/apm/") and name.endswith(".class"):
+                archive.extract(name, own)
+            elif common and name.startswith("BOOT-INF/lib/common-"):
+                with archive.open(name) as file, zipfile.ZipFile(file) as module:
+                    module.extractall(common, [n for n in module.namelist() if n.endswith(".class")])
 
 
 def print_report(name, executions, classes):
@@ -197,7 +236,7 @@ def print_report(name, executions, classes):
     directory = os.path.join(WORK, name)
     xml = os.path.join(directory, "report.xml")
     sources = [p for p in (os.path.join(os.environ.get("APM_DEMO", ""), m, "src/main/java") for m in
-                           ("common", "order-service", "strategy-gateway", "matching-engine")) if os.path.isdir(p)]
+                           ("common", *SERVICES)) if os.path.isdir(p)]
     result = run("java", "-jar", jar(JACOCO_CLI), "report", *executions, "--classfiles", classes,
                  *(a for s in sources for a in ("--sourcefiles", s)), "--name", name, "--xml", xml,
                  "--html", os.path.join(directory, "html"), capture_output=True)
@@ -250,26 +289,37 @@ def fresh(name):
     return directory
 
 
+def collect(service, reset):
+    """导出一个服务的数据，返回 (数据文件, 它自己的类, 公共模块的类)。"""
+    directory, app = fresh(service), app_of(service)
+    pods = running_pods(service)
+    if not pods:
+        sys.exit(f"{service} 没有运行中的 Pod")
+    executions = []
+    for pod in pods:
+        executions.append(os.path.join(directory, f"{pod}.exec"))
+        dump(pod, executions[-1], reset)
+        for path in kubectl("exec", pod, "-c", app, "--", "sh", "-c", f"ls {SAVED}/*.exec 2>/dev/null; true").split():
+            executions.append(os.path.join(directory, f"{pod}-{os.path.basename(path)}"))
+            copy_out(pod, path, executions[-1], app)
+            if reset:
+                kubectl("exec", pod, "-c", app, "--", "rm", path)
+    app_jar, own, common = (os.path.join(directory, n) for n in ("app.jar", "classes", "common"))
+    copy_out(pods[0], "/app/app.jar", app_jar, app)
+    unpack(app_jar, own, common)
+    return executions, own, common
+
+
 def report(services, reset):
-    for service in services:
-        directory = fresh(service)
-        pods = running_pods(service)
-        if not pods:
-            sys.exit(f"{service} 没有运行中的 Pod")
-        executions = [os.path.join(directory, f"{pod}.exec") for pod in pods]
-        for pod, target in zip(pods, executions):
-            dump(pod, target, reset)
-        for pod in pods:
-            for path in kubectl("exec", pod, "-c", service, "--", "sh", "-c", f"ls {SAVED}/*.exec 2>/dev/null; true").split():
-                executions.append(os.path.join(directory, os.path.basename(path)))
-                copy_out(pod, path, executions[-1], service)
-                if reset:
-                    kubectl("exec", pod, "-c", service, "--", "rm", path)
-        app = os.path.join(directory, "app.jar")
-        copy_out(pods[0], "/app/app.jar", app, service)
-        classes = os.path.join(directory, "classes")
-        unpack(app, classes)
-        print_report(service, executions, classes)
+    everything = []
+    with ThreadPoolExecutor() as pool:
+        collected = list(pool.map(lambda service: collect(service, reset), services))
+    for service, (executions, own, _) in zip(services, collected):
+        print_report(service, executions, own)
+        everything += executions
+    # 公共模块分别在几个服务里运行，合起来看才知道有没有走全
+    fresh("common")
+    print_report("common", everything, collected[0][2])
 
 
 def copy_in(pod, source, target):
@@ -316,9 +366,9 @@ def engine(node):
     finally:
         kubectl("delete", "pod", pod, "--ignore-not-found")
     classes = os.path.join(directory, "classes")
-    unpack(app, classes, skip=("LogTool",))
-    # 公共模块在业务服务的报告里统计
-    shutil.rmtree(os.path.join(classes, "com"), ignore_errors=True)
+    unpack(app, classes, None)
+    for path in glob.glob(os.path.join(classes, "**", "LogTool*.class"), recursive=True):
+        os.remove(path)
     print_report(name, [execution], classes)
 
 
@@ -330,7 +380,7 @@ def main():
     parser.add_argument("--inject", action="store_true", help="on 时同时挂上 Byteman")
     parser.add_argument("--service", action="append", choices=SERVICES, help="只处理这个服务，可以重复")
     arguments = parser.parse_args()
-    services = arguments.service or SERVICES
+    services = arguments.service or list(SERVICES)
     if arguments.action == "engine":
         engine(arguments.node)
     elif arguments.action == "report":
