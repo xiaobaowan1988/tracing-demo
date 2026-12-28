@@ -120,10 +120,11 @@ def question(text):
 def drain():
     """清空这个交易对的订单簿，让用例不受残留挂单影响。直接问引擎，不依赖数据库里的状态。"""
     for side, opposite, price in (("BUY", "SELL", PRICE * 100), ("SELL", "BUY", 1)):
-        left = place(side, 1_000_000, price)["remaining"]
-        if left:
-            # 吃剩的部分挂在最优价上，用同价同量的反向单正好抵消
-            place(opposite, left, price)
+        # 之前中断的运行可能留下不止一笔大单，一直吃到有剩余为止
+        while not (left := place(side, 1_000_000, price)["remaining"]):
+            pass
+        # 吃剩的部分挂在最优价上，用同价同量的反向单正好抵消
+        place(opposite, left, price)
 
 
 def tick(trade_id, timeout=20):

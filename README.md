@@ -35,33 +35,38 @@ trace 能看到走了哪些方法，看不到方法里的 `if` 走了哪边。`s
 
 ```bash
 export APM_DEMO=/path/to/apm-demo
-./scripts/coverage.py on               # 业务服务挂上 JaCoCo，重启一次
+./scripts/coverage.py on               # 业务服务和引擎挂上 JaCoCo，重启一次
 ./scripts/coverage.py report --reset   # 清零
 #  …… 跑一个测试场景 ……
 ./scripts/coverage.py report           # 只统计这个场景，不需要重启
-./scripts/coverage.py engine           # 撮合引擎：在临时 Pod 里重放它的输入来统计
+./scripts/coverage.py engine           # 不想重启撮合引擎时：在临时 Pod 里重放它的输入来统计
 ./scripts/coverage.py off              # 卸下，重启一次
 ```
 
 - 业务服务上 JaCoCo 写在 SkyWalking agent 的前面。两者改写同一批类，这个顺序实测数据正确，反过来没有测过。
 - 统计的是一段时间内所有请求的总和，不能对应到某一条 trace。要看单个场景，先清零，并保证期间没有其他流量。
 - 数据在内存里，Pod 重启就清空，重启前要先导出。`tcpserver` 没有认证，所以只监听 localhost，由脚本通过 `kubectl port-forward` 连接。
-- 引擎从头重放全部输入，日志被清理过就不能用；快照恢复这类不由输入触发的代码不会被统计为已走。
+- `engine` 从头重放全部输入，日志被清理过就不能用；快照恢复这类不由输入触发的代码不会被统计为已走。
 
 `install-k8s.sh` 面向没有 systemd 的沙箱，正常主机请按官方文档安装。
 接入已有集群时只需要 `plugin/apisix/` 和 `deploy/apisix/`，把其中的 OAP 地址换成自己的。
 
 ### 按报告补测试
 
-`scripts/test-order-service.py` 是按报告里没走到的代码补出来的业务测试。全部请求都走集群里的真实调用链，不用模拟对象：
+下面两个脚本是按报告里没走到的代码补出来的业务测试。全部请求都走集群里的真实调用链，不用模拟对象：
 
 ```bash
 export APM_DEMO=/path/to/apm-demo
-./scripts/coverage.py on --inject --service order-service
-./scripts/test-order-service.py --faults --inject   # 约 5 分钟，在集群节点上用 root 运行
-./scripts/coverage.py report --service order-service
-./scripts/coverage.py off --service order-service
+./scripts/coverage.py on --inject
+./scripts/test-order-service.py --faults --inject   # order-service，约 8 分钟，在集群节点上用 root 运行
+./scripts/test-engines.py                           # strategy-gateway 和两个引擎，约 8 分钟，同上
+./scripts/coverage.py report
+./scripts/coverage.py off
 ```
+
+公共模块 `common` 在几个服务里分别运行，报告把它们的数据合在一起统计，所以要跑完两个脚本再看。
+
+`test-order-service.py`：
 
 不带参数只跑正常、异常、查重和并发用例，不影响别人。每个用例都核对接口返回和数据库；主要用例还带着自己的 TraceID，
 最后到 SkyWalking 核对调用链，并打印 TraceID，可以直接在界面上搜索。
@@ -71,12 +76,17 @@ export APM_DEMO=/path/to/apm-demo
   用 Byteman 在运行中的 JVM 里临时加载规则，**不改业务代码和 jar**，请求仍走完整的调用链。`order-service` 会重启两次。
   Byteman 的端口可以改写进程里的任何代码，只监听 localhost，不要用于生产。
 
-跑完后 `order-service` 自己的代码，分支和行全部走过。报告里只剩公共模块 `Protocol` 中引擎和策略服务使用的编码方法。
-
 下单接口的状态码：400 是参数不对或单号重复，500 是没能落库，可以用同一个单号重试。
 落库之后的任何失败都返回 504 和 `orderId`，表示结果未确认：可能已经成交，也可能没进入引擎。客户端应该用 `orderId` 查询，
 状态 `UNKNOWN` 会由下面的对账程序更正。规则不明确的地方不判对错，会列为“待确认”，目前没有。
 需要 `apm-demo` 默认分支的最新版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
+
+`test-engines.py`：
+
+- 策略引擎不对外提供均线，测试按成交记录推算出精确值，用“差 1 不触发、刚好 1% 触发”来核对。超时、快照、恢复之后都用这个办法确认状态没有变。
+- 快照和停机用 Aeron 自带的 `ClusterTool` 触发，与生产上的运维操作相同。撮合引擎的三个节点会一起停机，再从快照恢复。
+- 引擎退出时由随 JVM 启动加载的 Byteman 规则保存覆盖率，下次 `report` 会一起算进去。Pod 被删除时才会丢。
+- `strategy-engine` 在部署里没有持久卷，容器一重启均线就从头算。为了测恢复，`coverage.py on` 会给它挂一个临时目录，`off` 时去掉。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 

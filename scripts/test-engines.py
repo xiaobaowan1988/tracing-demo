@@ -216,8 +216,14 @@ def test_strategy_timeout():
         time.sleep(6)
     check("超时后重试成功，只下了一笔订单", len(strategy_order(loud, 40)), 1)
     check("引擎没有重启", t.restarts("strategy"), before)
-    settle()
+    # 超时的那次请求已经发出，引擎恢复后照样处理；加上重试，同一笔成交算了两次
+    price = int(t.sql(f"SELECT price FROM trades WHERE id = {loud}")[0][0])
+    average.now()
+    average.value += truncated(price - average.value, 8)
     cancel_out(loud)
+    settle()
+    check_threshold("同一笔成交在引擎里算了两次均线（按两次推算才相符）", average)
+    t.question("策略引擎不按成交号去重：超时重试会让同一笔成交算两次均线")
 
 
 def strategy_process():
@@ -328,16 +334,21 @@ def test_strategy_snapshot():
 
 
 def test_snapshot_failures():
+    average, before, count = Average(), t.restarts("strategy"), snapshots("strategy-0")
     for reason, result in (("Archive 关闭", -4), ("写到了上限", -5)):
         print(f"写快照失败（{reason}）：")
-        average, before, count = Average(), t.restarts("strategy"), snapshots("strategy-0")
-        with contextlib.suppress(RuntimeError), coverage.injected("strategy-engine", fault_on_next_snapshot(result)):
+        error = f"snapshot publication failed: {result}"
+        logged = strategy_log().count(error)
+        with coverage.injected("strategy-engine", fault_on_next_snapshot(result)):
             cluster_tool("strategy-0", "snapshot")
-            time.sleep(20)
-        print("  引擎重启次数：", t.restarts("strategy")["strategy-0"] - before["strategy-0"], "快照数：",
-              snapshots("strategy-0") - count)
-        settle(120)
-        check_threshold("没有丢状态，均线正确", average)
+            t.wait_for(lambda: strategy_log().count(error) > logged, 30)
+        settle()
+        check("记录了错误，没有留下写了一半的快照，引擎没有重启",
+              (strategy_log().count(error) - logged, snapshots("strategy-0") - count, t.restarts("strategy")), (1, 0, before))
+        check_threshold("继续服务，均线正确", average)
+    cluster_tool("strategy-0", "snapshot")
+    t.wait_for(lambda: snapshots("strategy-0") > count, 30)
+    check("之后再打快照能成功", snapshots("strategy-0") > count, True)
 
 
 def test_load_failure():
@@ -347,10 +358,19 @@ def test_load_failure():
     average.now()
     t.kubectl("exec", "strategy-0", "--", "touch", coverage.FAIL_LOAD)
     cluster_tool("strategy-0", "shutdown")
-    t.wait_for(lambda: t.restarts("strategy")["strategy-0"] >= before["strategy-0"] + 2, 90)
-    check("这次启动失败退出，再次重启后正常", wait_restarted("strategy", before), {"strategy-0": 2})
-    settle(120)
-    check_threshold("状态正确，没有带着读了一半的快照运行", average)
+    check("停机后重启", wait_restarted("strategy", before), {"strategy-0": 1})
+    t.wait_for(lambda: "snapshot image closed before end of stream" in strategy_log(), 60)
+    check("发现快照不完整，报错，没有带着读了一半的状态运行", "failed to start service=0" in strategy_log() and
+          "role changed" not in strategy_log(), True)
+    time.sleep(20)
+    if t.restarts("strategy")["strategy-0"] == before["strategy-0"] + 1:
+        ready = t.kubectl("get", "pod", "strategy-0", "-o", "jsonpath={.status.containerStatuses[0].ready}")
+        t.question(f"引擎启动失败后进程没有退出，Pod 的 ready 仍是 {ready}，Kubernetes 不会重启它，要人工处理")
+        t.kubectl("exec", "strategy-0", "--", "sh", "-c", "kill -TERM 1")
+        t.wait_for(lambda: t.restarts("strategy")["strategy-0"] == before["strategy-0"] + 2, 60)
+    t.kubectl("wait", "--for=condition=Ready", "pod/strategy-0", "--timeout=120s")
+    settle(180)
+    check_threshold("再次重启后读到完整的快照，均线正确", average)
 
 
 def test_matching_snapshot():
@@ -385,6 +405,9 @@ def main():
         sys.exit(f"没有这些用例：{unknown}，可选：{list(TESTS)}")
     t.BASE, t.APM = f"http://{t.cluster_ip(t.NAMESPACE, 'order-service')}:8081/api/orders", t.load_apm_verify()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # 引擎刚重启时，选主和重连要二十秒左右
+    if not t.wait_until_matching():
+        sys.exit("撮合引擎没有恢复，不能下单")
     t.drain()
     for name in names:
         started = time.time()

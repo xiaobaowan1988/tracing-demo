@@ -98,10 +98,13 @@ def startup_rules():
     """这些方法在启动时就执行了，运行中再注入来不及，所以随 JVM 启动加载。"""
     save = "".join(save_rule(f"{name} {at}", f"CLASS {main}\nMETHOD main\nAT {at}", "exit")
                    for name, main in ENGINES.items() for at in ("EXIT", "EXCEPTION EXIT"))
+    # 收到停止信号时，JVM 不等 main 返回就会退出，上面的来不及写，所以在 barrier 放行之前先存一次
+    save += save_rule("stopping", "CLASS org.agrona.concurrent.ShutdownSignalBarrier\nMETHOD close\nAT ENTRY", "stop")
     # 平时不起作用。测试脚本建了 FAIL_LOAD 文件后，下一次启动读快照时会像连接中断一样，只生效一次
     start = "CLASS com.example.apm.common.AbstractEngine\nMETHOD onStart\n"
     return save + (
-        f'RULE arm\n{start}AT ENTRY\nIF new java.io.File("{FAIL_LOAD}").delete()\nDO flag("load")\nENDRULE\n'
+        f'RULE arm\n{start}AT ENTRY\nBIND file:java.io.File = new java.io.File("{FAIL_LOAD}")\n'
+        f'IF file.delete()\nDO flag("load")\nENDRULE\n'
         f'RULE nothing read\n{start}AFTER WRITE $fragments\nIF flagged("load")\nDO $fragments = 0\nENDRULE\n'
         f'RULE closed\n{start}AFTER INVOKE io.aeron.Image.isClosed\nIF flagged("load")\nDO $! = true\nENDRULE\n')
 
