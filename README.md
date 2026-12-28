@@ -123,7 +123,7 @@ curl -s localhost:8083 | jq .differences      # 当前的差异；同时写在 r
 - 只补数据库里已经有的成交，保证下游收到消息时能查到。`source` 取自 `orders.source`，升级前的订单没有记录，写 `UNKNOWN`。
 - 核对到哪一笔记在 `reconciler_published` 表里，其中还没发出去的记在 `reconciler_unpublished` 表里，其余的不再核对，所以消息过期或主题被清空都不会把旧成交重发一遍。
   第一次启用时从当时最新的成交算起，更早丢的消息不补。
-- 极端情况下可能重复发送，其他消费者要按 `tradeId` 去重，并自己决定怎么处理 `replayed`。
+- 极端情况下可能重复发送，比如消息还没被对账程序看到，主题就被清空了，这时无法知道发没发过，会补发。其他消费者要按 `tradeId` 去重，并自己决定怎么处理 `replayed`。
 - 只保证消息到了 Kafka，不管消费者有没有处理成功。
 - 升级顺序：先给数据库加列（`deploy.sh` 会执行 `docker/mysql-upgrade.sql`），再升级 `order-service` 和 `strategy-gateway`，最后是 `reconciler`。
 

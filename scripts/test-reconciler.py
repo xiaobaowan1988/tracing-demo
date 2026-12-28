@@ -286,8 +286,14 @@ def signals(trade_ids):
     return t.sql(f"SELECT client_order_id FROM orders WHERE client_order_id IN ({names})")
 
 
+def unconfirmed(latest):
+    """到 latest 为止，对账程序还没有在 Kafka 里确认的成交。"""
+    up_to = int(t.sql("SELECT up_to_trade_id FROM reconciler_published")[0][0])
+    return {int(row[0]) for row in t.sql("SELECT trade_id FROM reconciler_unpublished")} | set(range(up_to + 1, latest + 1))
+
+
 def test_kafka(crashed):
-    """crashed 是之前写库失败的成交，它们也没有发到 Kafka。"""
+    """crashed 是之前的用例里没有写进数据库的成交，它们也没有发到 Kafka。"""
     print("Kafka 停机 2 分多钟，数据也被清空：")
     t.drain()
     early = None
@@ -305,7 +311,11 @@ def test_kafka(crashed):
     check("对照：正常送到的成交会触发策略下单", len(signals([control])), 1)
     time.sleep(1)
     t.drain()
-    time.sleep(5)
+    # 对账程序没来得及看到的消息，清空后无法知道发没发过，会补发。所以要先等它确认
+    latest = int(t.sql("SELECT MAX(id) FROM trades")[0][0])
+    unsent = {early} if early else set(crashed)
+    t.wait_for(lambda: unconfirmed(latest) <= unsent, 60)
+    check("Kafka 停机前，已发出的都确认过，只差没发出去的", unconfirmed(latest), unsent & unconfirmed(latest))
     t.place("SELL", 22)
     t.kubectl("scale", "deployment/kafka", "--replicas=0")
     try:
@@ -335,7 +345,7 @@ def test_kafka(crashed):
     if crashed:
         t.wait_for(lambda: set(crashed) <= messages().keys(), 60)
         audited = {int(r[0]) for r in t.sql("SELECT target_id FROM reconciler_repairs WHERE type = 'message'")}
-        check("之前写库失败的 20 笔也补发了，每笔都有记录", (set(crashed) <= messages().keys(), set(crashed) <= audited),
+        check(f"之前没写进数据库的 {len(crashed)} 笔也补发了，每笔都有记录", (set(crashed) <= messages().keys(), set(crashed) <= audited),
               (True, True))
     set_repair(False)
     t.wait_for(lambda: len(report().get("kafka", {}).get("missing", [])) == len(lost), 200)
@@ -394,7 +404,7 @@ def main():
             test_wrong_status()
             crashed = test_crash()
             test_replaced_log()
-            test_kafka(crashed)
+            test_kafka([timed_out[0]["id"], *crashed])
     finally:
         set_repair(True)
     t.drain()
