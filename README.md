@@ -59,7 +59,7 @@ export APM_DEMO=/path/to/apm-demo
 export APM_DEMO=/path/to/apm-demo
 ./scripts/coverage.py on --inject
 ./scripts/test-order-service.py --faults --inject   # order-service，约 8 分钟，在集群节点上用 root 运行
-./scripts/test-engines.py                           # strategy-gateway 和两个引擎，约 8 分钟，同上
+./scripts/test-engines.py                           # strategy-gateway 和两个引擎，约 15 分钟，同上
 ./scripts/coverage.py report
 ./scripts/coverage.py off
 ```
@@ -87,6 +87,13 @@ export APM_DEMO=/path/to/apm-demo
 - 快照和停机用 Aeron 自带的 `ClusterTool` 触发，与生产上的运维操作相同。撮合引擎的三个节点会一起停机，再从快照恢复。
 - 引擎退出时由随 JVM 启动加载的 Byteman 规则保存覆盖率，下次 `report` 会一起算进去。Pod 被删除时才会丢。
 - `strategy-engine` 在部署里没有持久卷，容器一重启均线就从头算。为了测恢复，`coverage.py on` 会给它挂一个临时目录，`off` 时去掉。
+
+策略链路出错时：
+
+- 依赖的服务出错，`strategy-gateway` 从 1 秒到 30 秒逐步拉长间隔重试，约 5 分钟后放弃。期间后面的成交排队等待。
+- 放弃的消息，以及不是 JSON、交易对不存在、订单参数不对这类重试没有用的，原样转到 `trades-dlt` 主题，日志里有一条 `ERROR`。没有程序自动处理它们，要人工查看。
+- 引擎的工作线程退出后进程可能还在。`deploy/demo.yaml` 的存活检查读 Aeron 每秒写的心跳，停了就重启引擎。
+- `strategy-engine` 没有持久卷，Pod 重建后均线从头算，`strategy-tailer` 也要跟着重启，否则会漏掉一段引擎的 span。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 
