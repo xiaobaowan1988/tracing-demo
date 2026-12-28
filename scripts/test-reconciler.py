@@ -315,12 +315,13 @@ def test_kafka(crashed):
     latest = int(t.sql("SELECT MAX(id) FROM trades")[0][0])
     unsent = {early} if early else set(crashed)
     t.wait_for(lambda: unconfirmed(latest) <= unsent, 60)
-    waiting = unconfirmed(latest)
-    check("Kafka 停机前，已发出的都确认过，只差没发出去的", waiting - unsent, set())
+    check("Kafka 停机前，已发出的都确认过，只差没发出去的", unconfirmed(latest) - unsent, set())
     t.place("SELL", 22)
     t.kubectl("scale", "deployment/kafka", "--replicas=0")
     try:
         t.kubectl("wait", "--for=delete", "pod", "-l", "app=kafka", "--timeout=60s")
+        # 停机后才取：停机前的最后几秒里还可能补发
+        waiting = unconfirmed(latest)
         with ThreadPoolExecutor(10) as pool:
             takers = list(pool.map(lambda i: t.place("BUY", 1, source=None if i % 2 else "STRATEGY"), range(20)))
         started = time.time()
