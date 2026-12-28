@@ -202,10 +202,9 @@ def signal_while(average, fault, seconds):
     before, price = signals(), average.now() + 2 * average.threshold()
     t.place("SELL", 1, price)
     with coverage.injected("strategy-gateway", t.rule(
-            "wait", "CLASS com.example.apm.common.ClusterGateway\nMETHOD call\nAT EXIT", "Thread.sleep(6000L)",
+            "wait", "CLASS com.example.apm.common.ClusterGateway\nMETHOD call\nAT EXIT", "Thread.sleep(2000L)",
             f'flag("{uuid.uuid4()}")')):
         source = t.place("BUY", 1, price, source=None)["trades"][0]["tradeId"]
-        time.sleep(1)
         with fault():
             time.sleep(seconds)
     strategy_order(source, 60)
@@ -225,7 +224,9 @@ def test_order_rejected():
 
     print("策略下单时，订单已落库，但撮合超时（冻结全部撮合引擎）：")
     before = gateway_log().count("was already accepted")
-    source, counted = signal_while(average, lambda: t.frozen(t.engine_processes().values()), 12)
+    engines = t.engine_processes().values()
+    # 2 秒后下单，再等 5 秒超时。冻结满 10 秒引擎就会被 Aeron 终止
+    source, counted = signal_while(average, lambda: t.frozen(engines), 8)
     check("返回 504 和订单号：当作已下单，不再重试", (gateway_log().count("was already accepted") - before,
                                       len(strategy_order(source)), counted), (1, 1, 1))
     t.wait_for(lambda: t.sql(f"SELECT status FROM orders WHERE client_order_id = 'strategy-{source}'") == [["NEW"]], 40)
