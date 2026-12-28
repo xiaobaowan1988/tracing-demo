@@ -75,7 +75,7 @@ export APM_DEMO=/path/to/apm-demo
 
 规则不明确的地方不判对错，列为“待确认”。目前都是同一类问题：引擎已经收到或成交了订单，后面的步骤失败，数据库或策略服务没有跟上，
 `order-service` 自己不会补，MySQL 和 Kafka 都由下面的对账程序补；另外重连等待时线程被中断后，`order-service` 只有重启才能恢复。
-需要 `apm-demo` 的 `claude/reconciler-kafka` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
+需要 `apm-demo` 默认分支的最新版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 
