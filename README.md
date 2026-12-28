@@ -76,7 +76,7 @@ export APM_DEMO=/path/to/apm-demo
 下单接口的状态码：400 是参数不对或单号重复，500 是没能落库，可以用同一个单号重试。
 落库之后的任何失败都返回 504 和 `orderId`，表示结果未确认：可能已经成交，也可能没进入引擎。客户端应该用 `orderId` 查询，
 状态 `UNKNOWN` 会由下面的对账程序更正。规则不明确的地方不判对错，会列为“待确认”，目前没有。
-需要 `apm-demo` 的 `claude/gateway-recovery` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
+需要 `apm-demo` 默认分支的最新版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 
