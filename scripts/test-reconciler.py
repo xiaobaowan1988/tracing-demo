@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""对账程序和持久卷的集群测试。只用于测试环境，在集群节点上用 root 运行，约 4 分钟，期间不能正常下单。
+"""对账程序和持久卷的集群测试。只用于测试环境，在集群节点上用 root 运行，约 8 分钟，期间不能正常下单。
 
-制造真实的不一致，核对对账程序是否一项不多、一项不少地报告出来；最后按报告修好数据，差异应该消失。
+先关掉补写（REPAIR=false），制造真实的不一致，核对是否一项不多、一项不少地报告出来；再打开补写，核对修好的结果，
+以及不该写的时候没有写。结束后恢复成 deploy/demo.yaml 里的设置。
 需要环境变量 APM_DEMO。下单、冻结引擎等操作来自 test-order-service.py。
 """
 import importlib.util
@@ -124,33 +125,155 @@ def test_restart(baseline):
     return top_trade, lost_ids
 
 
-def test_repair(baseline, timed_out, changed_trade, lost_ids):
-    print("按报告修好数据：")
+def set_repair(enabled, replicas=1):
+    t.kubectl("set", "env", "deployment/reconciler", f"REPAIR={str(enabled).lower()}")
+    t.kubectl("scale", "deployment/reconciler", f"--replicas={replicas}")
+    t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
+    t.wait_for(lambda: sum(line.count("Running") for line in t.kubectl(
+        "get", "pods", "-l", "app=reconciler", "--no-headers").splitlines()) == replicas, 60)
+
+
+def snapshot():
+    """两张业务表的全部内容。"""
+    return t.sql("SELECT * FROM orders ORDER BY id"), t.sql("SELECT * FROM trades ORDER BY id")
+
+
+def repairs(after=0):
+    return [tuple(row) for row in t.sql(f"SELECT type, target_id FROM reconciler_repairs WHERE id > {after} ORDER BY id")]
+
+
+def last_repair():
+    return int(t.sql("SELECT COALESCE(MAX(id), 0) FROM reconciler_repairs")[0][0])
+
+
+def trade_of(taker_id):
+    return t.sql(f"SELECT maker_order_id, price, qty FROM trades WHERE taker_order_id = {taker_id} ORDER BY id")
+
+
+def balanced():
+    """每笔订单：下单量 - 剩余量 = 成交量之和。返回不符合的订单。"""
+    return t.sql("SELECT o.id FROM orders o LEFT JOIN (SELECT taker_order_id AS id, qty FROM trades UNION ALL "
+                 "SELECT maker_order_id, qty FROM trades) x ON x.id = o.id GROUP BY o.id "
+                 "HAVING MAX(o.qty) - MAX(o.remaining) <> COALESCE(SUM(x.qty), 0)")
+
+
+def test_halt(changed_trade):
+    print("打开补写，但有一笔成交的数量被人改过：")
+    before = snapshot()
+    set_repair(True)
+    t.wait_for(lambda: report().get("repair") == "halted", 60)
+    time.sleep(5)
+    check("停止写入，并说明原因", (report()["repair"], f"id={changed_trade}," in (report()["haltedBecause"] or "")),
+          ("halted", True))
+    check("业务数据一个字都没有动", snapshot() == before, True)
+
+
+def test_repair(timed_out, changed_trade, lost_ids):
+    print("把那笔成交改回来，其余的由对账程序自动补：")
     trade, taker_id, maker_id, resting_id = timed_out
-    e = trade["expected"]
-    fill = "UPDATE orders SET remaining = remaining - {qty}, status = IF(remaining = 0, 'FILLED', 'PARTIALLY_FILLED') WHERE id = "
-    t.sql("START TRANSACTION; INSERT INTO trades (id, symbol, taker_order_id, maker_order_id, price, qty) VALUES "
-          f"({e['id']}, '{e['symbol']}', {taker_id}, {maker_id}, {e['price']}, {e['qty']}); "
-          f"{fill.format(qty=e['qty'])}{maker_id}; {fill.format(qty=e['qty'])}{taker_id}; "
-          f"UPDATE orders SET status = 'NEW' WHERE id = {resting_id} AND status = 'UNKNOWN'; "
-          f"UPDATE trades SET qty = qty - 1 WHERE id = {changed_trade}; "
-          f"DELETE FROM orders WHERE id IN ({', '.join(map(str, lost_ids))}); COMMIT")
-    t.wait_for(lambda: differences().keys() == baseline, 30)
-    check("差异全部消失", differences().keys() - baseline, set())
+    t.sql(f"UPDATE trades SET qty = qty - 1 WHERE id = {changed_trade}")
+    t.wait_for(lambda: report().get("repair") == "on" and not differences(), 90)
+    check("差异全部消失", differences(), {})
+    check("丢失的成交补上了，双方都是全部成交", (trade_of(taker_id), t.state(taker_id), t.state(maker_id)),
+          ([[str(maker_id), str(PRICE), "3"]], ("FILLED", 0), ("FILLED", 0)))
+    check("  记录的是真实的成交时间，不是补写的时间", t.sql(
+        f"SELECT ABS(TIMESTAMPDIFF(SECOND, o.created_at, x.created_at)) <= 10 FROM trades x JOIN orders o "
+        f"ON o.id = x.taker_order_id WHERE x.id = {trade['id']}")[0][0], "1")
+    check("没成交的超时单改回 NEW", t.state(resting_id), ("NEW", 1))
+    check("引擎没收到的改成 REJECTED", {t.state(i) for i in lost_ids}, {("REJECTED", 1)})
+    check("每次修改都有记录", {("trade", str(trade["id"])), ("order", str(resting_id)),
+                       *(("order", str(i)) for i in lost_ids)} <= set(repairs()), True)
+    check("所有订单：成交量 + 剩余量 = 下单量", balanced(), [])
+
+
+def test_wrong_status():
+    print("订单被误标成 REJECTED，其实在引擎里：")
+    order = t.place("SELL", 1, PRICE * 50)
+    t.sql(f"UPDATE orders SET status = 'REJECTED' WHERE id = {order['orderId']}")
+    t.wait_for(lambda: t.state(order["orderId"])[0] == "NEW", 40)
+    check("自动改回 NEW", t.state(order["orderId"]), ("NEW", 1))
+
+
+def test_crash():
+    """trades 表改名，让引擎成交后的写库真的失败，造成一批丢失的成交；补写到一半时强制杀掉对账程序。"""
+    print("20 笔成交没有写进数据库，两个对账程序一起补，中途被杀，MySQL 也重启：")
+    mark, maker = last_repair(), t.place("SELL", 40)
+    bodies = [t.request("BUY", 2) for _ in range(20)]
+    t.sql("RENAME TABLE trades TO trades_renamed_by_test")
+    try:
+        codes = {t.http("POST", body=body)[0] for body in bodies}
+        t.kubectl("delete", "pod", "-l", "app=mysql", "--force", "--grace-period=0")
+        t.kubectl("wait", "--for=condition=Ready", "pod", "-l", "app=mysql", "--timeout=180s")
+        t.kubectl("scale", "deployment/reconciler", "--replicas=2")
+        t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
+        ids = [t.order_id_of(body) for body in bodies]
+        # 锁住中间的一笔订单，让补写停在半路
+        with ThreadPoolExecutor(1) as pool:
+            lock = pool.submit(t.sql, f"START TRANSACTION; SELECT id FROM orders WHERE id = {ids[10]} FOR UPDATE; "
+                                      "SELECT SLEEP(20); ROLLBACK")
+            time.sleep(2)
+            t.sql("RENAME TABLE trades_renamed_by_test TO trades")
+            t.wait_for(lambda: len(repairs(mark)) >= 10, 15)
+            half = len(repairs(mark))
+            t.kubectl("delete", "pod", "-l", "app=reconciler", "--force", "--grace-period=0")
+            lock.result()
+    finally:
+        if t.sql("SHOW TABLES LIKE 'trades_renamed_by_test'"):
+            t.sql("RENAME TABLE trades_renamed_by_test TO trades")
+    check("下单全部返回 500，其实都成交了", codes, {500})
+    check("被杀时刚好补了一半", half, 10)
+    t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
+    t.wait_for(lambda: len(repairs(mark)) >= 20 and not differences(), 90)
+    time.sleep(5)
+    check("20 笔都补上，每笔只补一次", sorted(n for n in repairs(mark) if n[0] == "trade"), sorted(set(repairs(mark))))
+    check("  数量", len(repairs(mark)), 20)
+    check("每笔订单恰好成交一次，挂单方全部成交", ([trade_of(i) for i in ids], t.state(maker["orderId"])),
+          ([[[str(maker["orderId"]), str(PRICE), "2"]]] * 20, ("FILLED", 0)))
+    check("所有订单：成交量 + 剩余量 = 下单量", balanced(), [])
+    t.kubectl("scale", "deployment/reconciler", "--replicas=1")
+
+
+def test_replaced_log():
+    print("引擎日志不是原来那份（改掉记录的日志标识来模拟）：")
+    # 有一笔订单正等着被判为“引擎没收到”，这时绝不能改
+    name = f"test-{uuid.uuid4()}"
+    t.sql("INSERT INTO orders (client_order_id, symbol, side, price, qty, remaining, status, created_at) VALUES "
+          f"('{name}', '{t.SYMBOL}', 'BUY', 1, 1, 1, 'NEW', NOW() - INTERVAL 1 DAY)")
+    t.sql("UPDATE reconciler_progress SET log_id = log_id + 1")
+    order_id = t.order_id_of({"clientOrderId": name})
+    t.kubectl("rollout", "restart", "deployment/reconciler")
+    t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
+    t.wait_for(lambda: ("order", order_id) in differences(), 60)
+    time.sleep(5)
+    check("停止写入，订单没有被改", (report()["repair"], t.state(order_id)), ("halted", ("NEW", 1)))
+    t.sql("UPDATE reconciler_progress SET log_id = log_id - 1")
+    t.wait_for(lambda: t.state(order_id)[0] == "REJECTED", 20)
+    check("恢复后继续处理", t.state(order_id), ("REJECTED", 1))
 
 
 def main():
     t.BASE = f"http://{t.cluster_ip(t.NAMESPACE, 'order-service')}:8081/api/orders"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    print("清理之前留下的差异：")
+    set_repair(True)
     t.drain()
-    baseline = differences(settle()).keys()
-    if baseline:
-        print(f"开始前已有 {len(baseline)} 处差异，下面只看新增的")
-    test_clean(baseline)
-    timed_out = test_timeout(baseline)
-    test_repair(baseline, timed_out, *test_restart(differences().keys()))
+    t.wait_for(lambda: report().get("caughtUp") and not differences(), 100)
+    check("开始前没有差异", differences(settle()), {})
+    try:
+        set_repair(False)
+        t.wait_for(lambda: report().get("caughtUp"), 60)
+        test_clean(set())
+        timed_out = test_timeout(set())
+        changed_trade, lost_ids = test_restart(differences().keys())
+        test_halt(changed_trade)
+        test_repair(timed_out, changed_trade, lost_ids)
+        test_wrong_status()
+        test_crash()
+        test_replaced_log()
+    finally:
+        set_repair(True)
     t.drain()
-    check("最后再核对一遍", differences(settle()).keys() - baseline, set())
+    check("最后再核对一遍", differences(settle()), {})
     print(f"\n失败 {len(t.failures)} 项")
     sys.exit(bool(t.failures))
 

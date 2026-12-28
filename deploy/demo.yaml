@@ -279,7 +279,7 @@ spec:
           volumeMounts: [{ name: shm, mountPath: /dev/shm }]
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
 ---
-# 对账：以撮合引擎的日志为准核对 MySQL，只报告差异，不写数据
+# 对账：以撮合引擎的日志为准核对并补写 MySQL。REPAIR 改成 false 就只报告差异
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: reconciler, namespace: demo }
@@ -296,6 +296,7 @@ spec:
           imagePullPolicy: Never
           env:
             - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
+            - { name: REPAIR, value: "true" }
             - { name: DB_URL, value: "jdbc:mysql://mysql:3306/exchange" }
             - { name: DB_USER, value: exchange }
             - { name: DB_PASSWORD, value: exchange }

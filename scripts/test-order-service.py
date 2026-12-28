@@ -337,9 +337,12 @@ def test_timeout():
     # 挂单还在不在，只有引擎知道：再买一笔看能否成交
     probe = place("BUY", 3)
     if probe["status"] == "NEW":
-        question(f"超时的订单 {order_id} 实际上在引擎里成交了，吃掉了挂单 {maker['orderId']}；但数据库里它仍是 "
-                 f"{state(order_id)}，挂单方是 {state(maker['orderId'])}，成交记录 "
-                 f"{sql(f'SELECT COUNT(*) FROM trades WHERE taker_order_id = {order_id}')[0][0]} 笔。代码里没有对账逻辑")
+        # 引擎里已经成交，数据库还不知道，要靠 reconciler 补上
+        wait_for(lambda: state(order_id) == state(maker["orderId"]) == ("FILLED", 0), 40)
+        check("订单其实在引擎里成交了，对账程序补上了成交，双方都改成 FILLED",
+              (state(order_id), state(maker["orderId"]),
+               sql(f"SELECT maker_order_id, qty FROM trades WHERE taker_order_id = {order_id}")),
+              (("FILLED", 0), ("FILLED", 0), [[str(maker["orderId"]), "3"]]))
         place("SELL", 3)
     else:
         check("超时的订单没有进入引擎，挂单仍在", probe["trades"][0]["makerOrderId"], maker["orderId"])

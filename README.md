@@ -74,37 +74,45 @@ export APM_DEMO=/path/to/apm-demo
 跑完后 `order-service` 自己的代码，分支和行全部走过。报告里只剩公共模块 `Protocol` 中引擎和策略服务使用的编码方法。
 
 规则不明确的地方不判对错，列为“待确认”。目前都是同一类问题：引擎已经收到或成交了订单，后面的步骤失败，数据库或策略服务没有跟上，
-代码里没有对账和补发；另外重连等待时线程被中断后，`order-service` 只有重启才能恢复。
-需要 `apm-demo` 的 `claude/reconciler` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
+`order-service` 自己不会补，MySQL 由下面的对账程序补，Kafka 没有补发；另外重连等待时线程被中断后，`order-service` 只有重启才能恢复。
+需要 `apm-demo` 的 `claude/reconciler-repair` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 
 ## 对账
 
 引擎成交之后，如果超时、服务崩溃或写库失败，数据库就会和引擎对不上。`reconciler` 以引擎的 Raft 日志为准来核对：
-用同一份撮合代码重放日志，得到数据库应该有的订单和成交，再与 MySQL 比较。**目前只报告，不修改**，数据库会话是只读的。
+用同一份撮合代码重放日志，得到数据库应该有的订单和成交，再与 MySQL 比较，并自动补写。
+`deploy/demo.yaml` 里的 `REPAIR` 改成 `false` 就只报告，数据库会话也变成只读。
 
 ```bash
 kubectl -n demo port-forward svc/reconciler 8083 &
 curl -s localhost:8083 | jq .differences      # 当前的差异；同时写在 reconciler 的日志里
-./scripts/test-reconciler.py                  # 制造真实的不一致，核对报告，约 4 分钟，期间不能正常下单
+./scripts/test-reconciler.py                  # 制造真实的不一致，核对报告和补写，约 8 分钟，期间不能正常下单
 ```
 
 每条差异里，`expected` 是按引擎日志应该有的，`actual` 是数据库里的，`null` 表示没有：
 
-| 差异 | 含义 |
-|---|---|
-| `trade`，`actual` 为 `null` | 引擎成交了，数据库没有 |
-| `order`，两边都有 | 状态或剩余数量不对 |
-| `order`，`expected` 为 `null` | 数据库有这笔订单，引擎从没收到 |
-| `trade`，`expected` 为 `null` | 数据库里多出来的成交 |
-| `order-repeated` | 引擎收到过两次同样的订单号，通常是只清空了 MySQL |
+| 差异 | 含义 | 处理 |
+|---|---|---|
+| `trade`，`actual` 为 `null` | 引擎成交了，数据库没有 | 补上成交，更新双方订单 |
+| `order`，两边都有，只是状态为 `UNKNOWN` 或 `REJECTED` | 引擎其实收到了 | 更正状态 |
+| `order`，`expected` 为 `null` | 数据库有这笔订单，引擎从没收到 | 改成 `REJECTED` |
+| `order`，两边都有，其他不同 | 剩余数量对不上，又不缺成交 | 不改，一直报告 |
+| `trade`，`actual` 不为 `null` | 成交多出来，或内容不同 | **停止所有补写** |
+| `order`，`actual` 为 `null` | 引擎收到过的订单不见了 | **停止所有补写** |
+| `order-repeated` | 引擎收到过两次同样的订单号，通常是只清空了 MySQL | **停止所有补写** |
 
-- 订单稳定 10 秒后才核对，“引擎没收到”要等 30 秒，所以差异不会马上出现。
+停止补写时，接口的 `repair` 是 `halted`，`haltedBecause` 是原因，日志里有一条 `ERROR`。原因消除后自动恢复。
+引擎日志不是原来那份时也会停止（日志的标识记在 `reconciler_progress` 表里）。
+每次修改都在同一个事务里记到 `reconciler_repairs` 表。可以同时运行多个，不会重复补写。
+
+- 订单稳定 10 秒后才核对，“引擎没收到”要等 60 秒，所以差异不会马上出现。
 - 核对无误的内容不会再查。之后被改动的，要重启 `reconciler` 从头核对才能发现。
 - 重放用的撮合代码来自构建时的 `matching-engine`，必须与线上的引擎同一个版本。日志被清理过就不能从头重放，会停止并报错。
 - 数据在节点的 `/var/lib/demo-data`。引擎和 MySQL 要么都保留，要么都清空，只清一边会对不上。
-- 还不核对 Kafka 消息和 Redis 最新价。
+- 不补发 Kafka 消息，也不更新 Redis 最新价：补上的成交，下游服务收不到。
+- 引擎和 MySQL 都清空后，补写会从头开始；只有一边清空则会停止。
 
 ## 入口网关
 
