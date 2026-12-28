@@ -407,12 +407,12 @@ def test_serialization_failure():
     with coverage.injected("order-service", rule(
             "json", "CLASS com.fasterxml.jackson.databind.ObjectMapper\nMETHOD writeValueAsString\nAT ENTRY",
             'THROW new com.fasterxml.jackson.databind.JsonMappingException("injected")')):
-        status = http("POST", body=body, trace=expect_trace(
+        status, result = http("POST", body=body, trace=expect_trace(
             "转 JSON 失败", BOOKED, [n for n in PUBLISHED if n != "OrderService.publish"],
-            [PLACE, "OrderService.publish"]))[0]
+            [PLACE, "OrderService.publish"]))
     order_id = order_id_of(body)
-    check("返回 500", status, 500)
-    check("数据库里的成交是完整的", (state(order_id), state(maker["orderId"]), trades_of(order_id)),
+    check("返回 504 和订单号：结果未确认，不能说失败", (status, result.get("orderId")), (504, order_id))
+    check("数据库里的成交是完整的，状态没有被改成 UNKNOWN", (state(order_id), state(maker["orderId"]), trades_of(order_id)),
           (("FILLED", 0), ("FILLED", 0), 1))
     trade_id = sql(f"SELECT id FROM trades WHERE taker_order_id = {order_id}")[0][0]
     check("这时策略服务收不到这笔成交", tick(trade_id, 5), "")
@@ -429,23 +429,52 @@ def check_republished():
               [["1"]])
 
 
+@contextlib.contextmanager
+def unknown_rejected():
+    """让 MySQL 拒绝把订单改成 UNKNOWN。"""
+    sql("ALTER TABLE orders ADD CONSTRAINT rejected_by_test CHECK (status <> 'UNKNOWN')")
+    try:
+        yield
+    finally:
+        sql("ALTER TABLE orders DROP CONSTRAINT rejected_by_test")
+
+
 def test_call_failures():
-    for name, location, action in (
-            ("等待撮合时线程被中断", "java.util.concurrent.CompletableFuture.get", "Thread.currentThread().interrupt()"),
-            # 在请求发出之前就让它失败，否则引擎的回报可能先到
-            ("撮合调用异常结束", "java.util.Queue.add", '$future.completeExceptionally(new RuntimeException("injected"))')):
+    # 在请求发出之前就让它失败，否则引擎的回报可能先到
+    fail = '$future.completeExceptionally(new RuntimeException("injected"))'
+    for name, location, action, database, recorded in (
+            ("等待撮合时线程被中断", "java.util.concurrent.CompletableFuture.get", "Thread.currentThread().interrupt()",
+             contextlib.nullcontext, "UNKNOWN"),
+            ("撮合调用异常结束", "java.util.Queue.add", fail, contextlib.nullcontext, "UNKNOWN"),
+            ("撮合调用异常结束，状态也没能更新", "java.util.Queue.add", fail, unknown_rejected, "NEW")):
         print(f"{name}：")
         body = request("BUY", 1)
-        with coverage.injected("order-service", rule(
+        with database(), coverage.injected("order-service", rule(
                 "call", GATEWAY + f"METHOD call\nAT INVOKE {location}", action)):
-            status = http("POST", body=body, trace=expect_trace(
-                name, [API, "OrderRepository.insert"], ["OrderRepository.applyExecution", *PUBLISHED], [PLACE]))[0]
-        order_id = order_id_of(body)
-        recorded = state(order_id)
-        check("返回 500，之后的请求不受影响", (status, http("GET", f"/{order_id}")[0]), (500, 200))
+            status, result = http("POST", body=body, trace=expect_trace(
+                name, [API, "OrderRepository.insert"], ["OrderRepository.applyExecution", *PUBLISHED], [PLACE]))
+            order_id = order_id_of(body)
+            check(f"返回 504 和订单号，数据库里是 {recorded}", (status, result.get("orderId"), state(order_id)),
+                  (504, order_id, (recorded, 1)))
+        check("之后的请求不受影响", http("GET", f"/{order_id}")[0], 200)
+        wait_for(lambda: state(order_id)[0] == "NEW", 40)
+        check("对账程序查明它挂在引擎里，改成 NEW", state(order_id), ("NEW", 1))
         probe = place("SELL", 1)
-        if probe["trades"] and probe["trades"][0]["makerOrderId"] == order_id:
-            question(f"订单 {order_id} 返回了 500，数据库里是 {recorded}，没有标记为 UNKNOWN；它其实在引擎里挂着，之后还能成交")
+        check("  确实还在，之后正常成交", ([x["makerOrderId"] for x in probe["trades"]], state(order_id)),
+              ([order_id], ("FILLED", 0)))
+
+
+def test_interrupted_while_connected():
+    print("连接正常时，网关线程被中断：")
+    before = connections()
+    with coverage.injected("order-service", rule(
+            "interrupt", GATEWAY + "METHOD sendNext\nAT EXIT", "Thread.currentThread().interrupt()",
+            f'flag("{uuid.uuid4()}")')):
+        wait_for(lambda: "gateway thread was interrupted, ignored" in service_log(), 20)
+        check("中断被忽略", "gateway thread was interrupted, ignored" in service_log(), True)
+    maker = place("SELL", 1)
+    check("没有断开，订单正常成交", (connections() - before, [t["makerOrderId"] for t in place("BUY", 1)["trades"]]),
+          (0, [maker["orderId"]]))
 
 
 def test_publication_exhausted():
@@ -471,7 +500,11 @@ def test_session_closed():
 
 
 def connections():
-    return kubectl("logs", "deploy/order-service", "-c", "order-service").count("connected to cluster")
+    return service_log().count("connected to cluster")
+
+
+def service_log():
+    return kubectl("logs", "deploy/order-service", "-c", "order-service")
 
 
 def stop_and_restart(extra_rules="", before_stop=lambda: None):
@@ -506,10 +539,10 @@ def test_interrupted_reconnect():
     print("重连等待时线程被中断，然后停机重启：")
 
     def probe():
-        http("POST", body=request("SELL", 1, PRICE * 50))
-        # 引擎一切正常，规则也只生效一次，所以正常情况下这时应该已经恢复
-        if http("POST", body=request("SELL", 1, PRICE * 50))[0] == 504:
-            question("重连等待时线程被中断后，order-service 再也连不上引擎，还不停地刷日志，只有重启才能恢复")
+        before = connections()
+        status = http("POST", body=request("SELL", 1, PRICE * 50))[0]
+        check("自动重连，同一笔订单在 5 秒内完成，不用重启", (status, connections() - before), (200, 1))
+        check("中断确实发生过", "interrupted while waiting to reconnect" in service_log(), True)
     interrupt = rule("interrupt", GATEWAY + "METHOD sleep\nAT INVOKE java.lang.Thread.sleep",
                      "Thread.currentThread().interrupt()", f'flag("{uuid.uuid4()}")')
     stop_and_restart(interrupt + exhausted(), probe)
@@ -570,7 +603,7 @@ def main():
     tests = [test_validation, test_matching, test_query, test_idempotency, test_default_source]
     if arguments.inject:
         tests += [test_serialization_failure, test_call_failures, test_publication_exhausted,
-                  test_session_closed]
+                  test_session_closed, test_interrupted_while_connected]
     if arguments.faults:
         tests += [test_insert_failure, test_timeout, test_leader_failover]
     if arguments.inject:

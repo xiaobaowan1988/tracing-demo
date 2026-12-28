@@ -223,7 +223,7 @@ def test_crash():
     finally:
         if t.sql("SHOW TABLES LIKE 'trades_renamed_by_test'"):
             t.sql("RENAME TABLE trades_renamed_by_test TO trades")
-    check("下单全部返回 500，其实都成交了", codes, {500})
+    check("下单全部返回 504，其实都成交了", codes, {504})
     check("被杀时刚好补了一半", half, 10)
     t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
     t.wait_for(lambda: len(repairs(mark)) >= 20 and not differences(), 90)
