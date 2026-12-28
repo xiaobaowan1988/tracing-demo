@@ -315,7 +315,8 @@ def test_kafka(crashed):
     latest = int(t.sql("SELECT MAX(id) FROM trades")[0][0])
     unsent = {early} if early else set(crashed)
     t.wait_for(lambda: unconfirmed(latest) <= unsent, 60)
-    check("Kafka 停机前，已发出的都确认过，只差没发出去的", unconfirmed(latest), unsent & unconfirmed(latest))
+    waiting = unconfirmed(latest)
+    check("Kafka 停机前，已发出的都确认过，只差没发出去的", waiting - unsent, set())
     t.place("SELL", 22)
     t.kubectl("scale", "deployment/kafka", "--replicas=0")
     try:
@@ -343,10 +344,12 @@ def test_kafka(crashed):
         t.kubectl("rollout", "status", "deployment/kafka", "--timeout=120s")
     normal = t.place("BUY", 1)["trades"][0]["tradeId"]
     if crashed:
-        t.wait_for(lambda: set(crashed) <= messages().keys(), 60)
-        audited = {int(r[0]) for r in t.sql("SELECT target_id FROM reconciler_repairs WHERE type = 'message'")}
-        check(f"之前没写进数据库的 {len(crashed)} 笔也补发了，每笔都有记录", (set(crashed) <= messages().keys(), set(crashed) <= audited),
-              (True, True))
+        def audited():
+            return {int(r[0]) for r in t.sql("SELECT target_id FROM reconciler_repairs WHERE type = 'message'")}
+        t.wait_for(lambda: set(crashed) <= audited(), 60)
+        # 停机前就补发了的，消息已经跟着清空，只有当时还没发的才会在新的主题里
+        check(f"之前没写进数据库的 {len(crashed)} 笔也补发了，每笔都有记录",
+              (set(crashed) - audited(), waiting - messages().keys()), (set(), set()))
     set_repair(False)
     t.wait_for(lambda: len(report().get("kafka", {}).get("missing", [])) == len(lost), 200)
     time.sleep(3)
