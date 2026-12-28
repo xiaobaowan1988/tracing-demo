@@ -57,18 +57,24 @@ export APM_DEMO=/path/to/apm-demo
 
 ```bash
 export APM_DEMO=/path/to/apm-demo
-./scripts/test-order-service.py            # 正常、异常、查重和并发
-./scripts/test-order-service.py --faults   # 再加上写库失败、撮合超时和 leader 切换，在集群节点上用 root 运行
+./scripts/coverage.py on --inject --service order-service
+./scripts/test-order-service.py --faults --inject   # 约 5 分钟，在集群节点上用 root 运行
+./scripts/coverage.py report --service order-service
+./scripts/coverage.py off --service order-service
 ```
 
-每个用例都核对接口返回和数据库。主要用例还带着自己的 TraceID，最后到 SkyWalking 核对调用链（例如参数错误时没有写库、
-写库失败时没有进入撮合），并打印 TraceID，可以直接在界面上搜索。
+不带参数只跑正常、异常、查重和并发用例，不影响别人。每个用例都核对接口返回和数据库；主要用例还带着自己的 TraceID，
+最后到 SkyWalking 核对调用链，并打印 TraceID，可以直接在界面上搜索。
 
-`--faults` 在真实中间件上制造故障，期间其他人也不能下单：暂时把 `orders` 表改名、禁用 Redis 的 `DEL`、冻结引擎进程，结束后恢复。
+- `--faults` 在真实中间件上制造故障：暂时把 `orders` 表改名、禁用 Redis 的 `DEL`、冻结引擎进程，结束后恢复。期间不能下单。
+- `--inject` 触发真实环境里很难出现的故障：转 JSON 失败、线程被中断、Aeron 发送位置用完、会话被关闭、停机。
+  用 Byteman 在运行中的 JVM 里临时加载规则，**不改业务代码和 jar**，请求仍走完整的调用链。`order-service` 会重启两次。
+  Byteman 的端口可以改写进程里的任何代码，只监听 localhost，不要用于生产。
 
-跑完后 `OrderController`、`OrderService`、`OrderRepository` 的分支和行全部走过。
+跑完后 `order-service` 自己的代码，分支和行全部走过。报告里只剩公共模块 `Protocol` 中引擎和策略服务使用的编码方法。
 
-规则不明确的地方不判对错，列为“待确认”。目前有 1 项：撮合超时的订单可能已经在引擎里成交，而数据库里没有，代码里没有对账逻辑。
+规则不明确的地方不判对错，列为“待确认”。目前都是同一类问题：引擎已经收到或成交了订单，后面的步骤失败，数据库或策略服务没有跟上，
+代码里没有对账和补发；另外重连等待时线程被中断后，`order-service` 只有重启才能恢复。
 需要 `apm-demo` 的 `claude/order-validation` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
 
 不要同时冻结全部引擎超过 10 秒：Aeron 会终止它们，而演示的引擎没有持久卷，重启后订单簿清空、成交号从 1 开始，与 MySQL 里的记录冲突。

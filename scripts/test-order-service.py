@@ -2,6 +2,8 @@
 """order-service 的业务测试，用例按 coverage.py 报告里没走到的代码补齐。只用于测试环境。
 
   test-order-service.py            正常、异常和并发用例
+  test-order-service.py --inject   再加上真实环境里很难出现的故障：用 Byteman 在运行中的服务里注入，不改业务代码。
+                                   需要先执行 coverage.py on --inject --service order-service。会让 order-service 重启两次
   test-order-service.py --faults   再加上故障用例：短暂让写库失败，冻结撮合引擎来触发超时和 leader 切换。要在集群节点上用 root 运行
 
 全部请求都走集群里的真实调用链，不用模拟对象，故障也在真实的 MySQL、Redis 和引擎上制造。
@@ -24,6 +26,8 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+
+import coverage
 
 NAMESPACE, SYMBOL, PRICE = "demo", "ETH-USDT", 3000
 failures, questions, traces = [], [], []
@@ -122,9 +126,9 @@ def drain():
             place(opposite, left, price)
 
 
-def tick(trade_id):
+def tick(trade_id, timeout=20):
     """策略服务收到成交后写进 MongoDB 的行情。"""
-    deadline, found = time.time() + 20, ""
+    deadline, found = time.time() + timeout, ""
     while not found and time.time() < deadline:
         found = kubectl("exec", "deploy/mongo", "--", "mongosh", "--quiet", "strategy", "--eval",
                         f"const t = db.trade_ticks.findOne({{_id: {trade_id}}}); "
@@ -368,9 +372,150 @@ def test_leader_failover():
     check("旧 leader 自动重启并归队，另外两个节点没有重启", restarts(), {**before, old: before[old] + 1})
 
 
-def restarts():
-    pods = json.loads(kubectl("get", "pods", "-l", "app=matching", "-o", "json"))["items"]
+def restarts(app="matching"):
+    pods = json.loads(kubectl("get", "pods", "-l", f"app={app}", "-o", "json"))["items"]
     return {p["metadata"]["name"]: p["status"]["containerStatuses"][0]["restartCount"] for p in pods}
+
+
+def rule(name, location, action, condition="TRUE", bind=""):
+    return f"RULE {name}\n{location}\n{bind}IF {condition}\nDO {action}\nENDRULE\n"
+
+
+GATEWAY = "CLASS com.example.apm.common.ClusterGateway\n"
+
+
+def exhausted():
+    """Aeron 的发送位置用完：发送方法第一次返回 MAX_POSITION_EXCEEDED，消息没有发出。"""
+    once = uuid.uuid4()
+    return "".join(rule(f"exhausted {name}", f"CLASS io.aeron.{name}\nMETHOD offer(org.agrona.DirectBuffer, int, int, "
+                        "org.agrona.DirectBuffer, int, int, io.aeron.ReservedValueSupplier)\nAT ENTRY",
+                        "RETURN -5L", f'flag("{once}")') for name in ("ConcurrentPublication", "ExclusivePublication"))
+
+
+def test_serialization_failure():
+    print("成交消息转 JSON 失败：")
+    maker, body = place("SELL", 1), request("BUY", 1)
+    with coverage.injected("order-service", rule(
+            "json", "CLASS com.fasterxml.jackson.databind.ObjectMapper\nMETHOD writeValueAsString\nAT ENTRY",
+            'THROW new com.fasterxml.jackson.databind.JsonMappingException("injected")')):
+        status = http("POST", body=body, trace=expect_trace(
+            "转 JSON 失败", BOOKED, [n for n in PUBLISHED if n != "OrderService.publish"],
+            [PLACE, "OrderService.publish"]))[0]
+    order_id = order_id_of(body)
+    check("返回 500", status, 500)
+    check("数据库里的成交是完整的", (state(order_id), state(maker["orderId"]), trades_of(order_id)),
+          (("FILLED", 0), ("FILLED", 0), 1))
+    trade_id = sql(f"SELECT id FROM trades WHERE taker_order_id = {order_id}")[0][0]
+    if not tick(trade_id, 5):
+        question(f"订单 {order_id} 已经成交并落库，但用户看到 500，成交 {trade_id} 没有发给策略服务，代码里没有补发")
+
+
+def test_call_failures():
+    for name, location, action in (
+            ("等待撮合时线程被中断", "java.util.concurrent.CompletableFuture.get", "Thread.currentThread().interrupt()"),
+            # 在请求发出之前就让它失败，否则引擎的回报可能先到
+            ("撮合调用异常结束", "java.util.Queue.add", '$future.completeExceptionally(new RuntimeException("injected"))')):
+        print(f"{name}：")
+        body = request("BUY", 1)
+        with coverage.injected("order-service", rule(
+                "call", GATEWAY + f"METHOD call\nAT INVOKE {location}", action)):
+            status = http("POST", body=body, trace=expect_trace(
+                name, [API, "OrderRepository.insert"], ["OrderRepository.applyExecution", *PUBLISHED], [PLACE]))[0]
+        order_id = order_id_of(body)
+        recorded = state(order_id)
+        check("返回 500，之后的请求不受影响", (status, http("GET", f"/{order_id}")[0]), (500, 200))
+        probe = place("SELL", 1)
+        if probe["trades"] and probe["trades"][0]["makerOrderId"] == order_id:
+            question(f"订单 {order_id} 返回了 500，数据库里是 {recorded}，没有标记为 UNKNOWN；它其实在引擎里挂着，之后还能成交")
+
+
+def test_publication_exhausted():
+    print("Aeron 发送位置用完：")
+    maker, before = place("SELL", 1), connections()
+    with coverage.injected("order-service", exhausted()):
+        taker = place("BUY", 1, trace=expect_trace("发送位置用完", BOOKED + PUBLISHED))
+    check("连接断开并重连了一次", connections() - before, 1)
+    check("重连后把同一个请求发出去，只成交一次",
+          ([t["makerOrderId"] for t in taker["trades"]], trades_of(taker["orderId"])), ([maker["orderId"]], 1))
+
+
+def test_session_closed():
+    print("与引擎集群的会话被关闭：")
+    maker, before = place("SELL", 1), connections()
+    # run() 是一直在执行的循环，注入对它不起作用，要选循环里每轮调用的方法
+    with coverage.injected("order-service", rule(
+            "closed", GATEWAY + "METHOD sendNext\nAT EXIT", "$1.close()", f'$! == 0 AND flag("{uuid.uuid4()}")')):
+        wait_for(lambda: connections() > before, 20)
+        check("会话确实断开过，并自动重连了一次", connections() - before, 1)
+        taker = place("BUY", 1)
+    check("订单正常成交", [t["makerOrderId"] for t in taker["trades"]], [maker["orderId"]])
+
+
+def connections():
+    return kubectl("logs", "deploy/order-service", "-c", "order-service").count("connected to cluster")
+
+
+def stop_and_restart(extra_rules="", before_stop=lambda: None):
+    """给 order-service 发停止信号，等它停机并重新启动。停机时 JaCoCo 的端口已经关闭，在 close() 结束时把数据写到文件。"""
+    before, (pod,) = restarts("order-service"), coverage.running_pods("order-service")
+    saved = f"{coverage.SAVED}/shutdown-{uuid.uuid4().hex}.exec"
+    save = rule("save", GATEWAY + "METHOD close\nAT EXIT",
+                "out.write(org.jacoco.agent.rt.RT.getAgent().getExecutionData(false))",
+                bind=f'BIND out:java.io.FileOutputStream = new java.io.FileOutputStream("{saved}")\n')
+    try:
+        with coverage.injected("order-service", save + extra_rules):
+            before_stop()
+            kubectl("exec", pod, "-c", "order-service", "--", "sh", "-c", "kill -TERM 1")
+            wait_for(lambda: restarts("order-service") != before, 60)
+            wait_for(reachable, 120)
+    except RuntimeError:
+        # 进程已经重启，规则随之消失，卸载时会报没有这些规则
+        if restarts("order-service") == before:
+            raise
+    check("收到停止信号后退出并重启", restarts("order-service"), {n: c + 1 for n, c in before.items()})
+    check("停机时的覆盖率已保存", kubectl("exec", pod, "-c", "order-service", "--", "ls", saved).strip(), saved)
+
+
+def test_shutdown():
+    print("正常停机重启：")
+    maker = place("SELL", 1)
+    stop_and_restart()
+    check("重启后能继续下单，之前的挂单还能成交", [t["makerOrderId"] for t in place("BUY", 1)["trades"]], [maker["orderId"]])
+
+
+def test_interrupted_reconnect():
+    print("重连等待时线程被中断，然后停机重启：")
+
+    def probe():
+        http("POST", body=request("SELL", 1, PRICE * 50))
+        # 引擎一切正常，规则也只生效一次，所以正常情况下这时应该已经恢复
+        if http("POST", body=request("SELL", 1, PRICE * 50))[0] == 504:
+            question("重连等待时线程被中断后，order-service 再也连不上引擎，还不停地刷日志，只有重启才能恢复")
+    interrupt = rule("interrupt", GATEWAY + "METHOD sleep\nAT INVOKE java.lang.Thread.sleep",
+                     "Thread.currentThread().interrupt()", f'flag("{uuid.uuid4()}")')
+    stop_and_restart(interrupt + exhausted(), probe)
+    check("重启后恢复正常", wait_until_matching(), True)
+
+
+def wait_for(condition, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline and not condition():
+        time.sleep(1)
+
+
+def reachable():
+    try:
+        return http("GET", "/999999999")[0] == 404
+    except OSError:
+        return False
+
+
+def order_id_of(body):
+    return int(sql(f"SELECT id FROM orders WHERE client_order_id = '{body['clientOrderId']}'")[0][0])
+
+
+def trades_of(order_id):
+    return int(sql(f"SELECT COUNT(*) FROM trades WHERE taker_order_id = {order_id}")[0][0])
 
 
 def check_traces():
@@ -392,6 +537,7 @@ def check_traces():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--faults", action="store_true")
+    parser.add_argument("--inject", action="store_true")
     arguments = parser.parse_args()
     global BASE, APM
     BASE, APM = f"http://{cluster_ip(NAMESPACE, 'order-service')}:8081/api/orders", load_apm_verify()
@@ -399,7 +545,14 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     drain()
     tests = [test_validation, test_matching, test_query, test_idempotency, test_default_source]
-    for test in tests + ([test_insert_failure, test_timeout, test_leader_failover] if arguments.faults else []):
+    if arguments.inject:
+        tests += [test_serialization_failure, test_call_failures, test_publication_exhausted,
+                  test_session_closed]
+    if arguments.faults:
+        tests += [test_insert_failure, test_timeout, test_leader_failover]
+    if arguments.inject:
+        tests += [test_shutdown, test_interrupted_reconnect]
+    for test in tests:
         test()
     drain()
     check_traces()
