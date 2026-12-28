@@ -106,6 +106,22 @@ spec:
           volumeMounts:
             - { name: shm, mountPath: /dev/shm }
             - { name: data, mountPath: /app/cluster-data }      # Raft 日志和快照
+          # 引擎线程退出后进程还在，端口检查看不出来，所以看 Aeron 每秒写进标记文件的心跳（第 16 字节，毫秒）
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - |
+                  for f in /app/cluster-data/cluster/cluster-mark.dat /app/cluster-data/cluster/cluster-mark-service-0.dat; do
+                    beat=$(od -An -t d8 -j 16 -N 8 $f | tr -d ' ')
+                    age=$(( $(date +%s%3N) - ${beat:-0} ))
+                    [ $age -lt 30000 ] || { echo "$f: no heartbeat for ${age}ms"; exit 1; }
+                  done
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 512Mi } }]
   # 与 storage.yaml 里的 mysql-data 必须同时保留或同时清空：只留一边，订单号或成交号会对不上
   volumeClaimTemplates:
@@ -212,6 +228,22 @@ spec:
             - { name: CLUSTER_NODE_ID, value: "0" }
             - { name: CLUSTER_HOSTS, value: strategy-0.strategy.demo.svc.cluster.local }
           volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+          # 引擎线程退出后进程还在，端口检查看不出来，所以看 Aeron 每秒写进标记文件的心跳（第 16 字节，毫秒）
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - |
+                  for f in /app/cluster-data/cluster/cluster-mark.dat /app/cluster-data/cluster/cluster-mark-service-0.dat; do
+                    beat=$(od -An -t d8 -j 16 -N 8 $f | tr -d ' ')
+                    age=$(( $(date +%s%3N) - ${beat:-0} ))
+                    [ $age -lt 30000 ] || { echo "$f: no heartbeat for ${age}ms"; exit 1; }
+                  done
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 512Mi } }]
 ---
 apiVersion: v1

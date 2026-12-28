@@ -6,7 +6,7 @@
   test-engines.py 名字 ...      只跑这些用例，名字见 TESTS
 
 全部从真实下单开始，走集群里的完整调用链，不用模拟对象。难以出现的故障用 Byteman 在运行中的服务里注入，不改业务代码。
-引擎的快照和停机用 Aeron 自带的 ClusterTool 触发，与生产上的运维操作相同。
+需要 deploy/demo.yaml 里的存活检查。引擎的快照和停机用 Aeron 自带的 ClusterTool 触发，与生产上的运维操作相同。
 会让两个引擎和 strategy-gateway 重启。用 ETH-USDT 测试。
 """
 import contextlib
@@ -81,6 +81,15 @@ def send_to_kafka(message):
     subprocess.run(["kubectl", "-n", t.NAMESPACE, "exec", "-i", "deploy/kafka", "--",
                     "/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server", "localhost:9092", "--topic", "trades"],
                    input=message + "\n", text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def dead_letters():
+    """处理不了的消息。主题是第一次用到时才创建的。"""
+    output = subprocess.run(["kubectl", "-n", t.NAMESPACE, "exec", "deploy/kafka", "--",
+                             "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", "localhost:9092",
+                             "--topic", "trades-dlt", "--from-beginning", "--timeout-ms", "8000"],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    return output.splitlines()
 
 
 def tick_message(trade_id, **extra):
@@ -172,38 +181,55 @@ def test_kafka_messages():
 
     message = json.loads(tick_message(first))
     message.pop("replayed")
-    message["price"] = str(int(message["price"]) * 3)
     before = signals()
-    # 换一个很高的价格，保证重复的这一条也会触发
-    send_to_kafka(json.dumps({**message, "price": int(message["price"])}))
+    send_to_kafka(json.dumps(message))
     settle()
-    check("同一笔成交重复送到：不会重复下单", len(strategy_order(first)), 1)
-    if signals() - before != 1:
-        t.question(f"重复送到一次，信号计数却加了 {signals() - before}：订单服务返回 400，监听器重试了多次，每次都计数")
+    check("同一笔成交重复送到：不会重复下单，也不重复计数", (len(strategy_order(first)), signals() - before), (1, 0))
+    check_threshold("  也不会重复计入均线", average)
 
+    dead = dead_letters()
+    broken = json.dumps({**message, "tradeId": message["tradeId"] + 10_000_000, "symbol": "XXX-USDT"})
     send_to_kafka("{oops")
+    send_to_kafka(broken)
     settle()
-    check("不是 JSON 的消息被跳过，后面的照常处理", "{oops" in gateway_log() or "JsonParseException" in gateway_log(), True)
+    check("不是 JSON、交易对不存在的消息：马上转到 trades-dlt，不影响后面的", dead_letters()[len(dead):], ["{oops", broken])
     cancel_out(first)
     settle()
 
 
-def test_order_rejected():
-    print("策略下单时，订单服务写库失败（暂时把 orders 表改名）：")
-    average = Average()
-    t.place("SELL", 1, price := average.now() + 2 * average.threshold())
-    # 成交要先写进数据库，所以在策略服务要下单的那一刻才让写库失败
+def signal_while(average, fault, seconds):
+    """触发一个信号，在策略服务要下单的那一刻才制造故障：成交本身要先正常写进数据库。返回 (成交号, 期间计数增加)。"""
+    before, price = signals(), average.now() + 2 * average.threshold()
+    t.place("SELL", 1, price)
     with coverage.injected("strategy-gateway", t.rule(
             "wait", "CLASS com.example.apm.common.ClusterGateway\nMETHOD call\nAT EXIT", "Thread.sleep(6000L)",
             f'flag("{uuid.uuid4()}")')):
         source = t.place("BUY", 1, price, source=None)["trades"][0]["tradeId"]
         time.sleep(1)
-        with t.orders_table_missing():
-            time.sleep(12)
+        with fault():
+            time.sleep(seconds)
+    strategy_order(source, 60)
     settle()
-    check("信号有记录", json.loads(mongo(f"db.signals.countDocuments({{_id: {source}}})")), 1)
-    if not strategy_order(source):
-        t.question("监听器连续重试 10 次都失败后跳过这条消息：信号有记录，订单却没有下，也没有补下")
+    return source, signals() - before
+
+
+def test_order_rejected():
+    average = Average()
+    print("策略下单时，订单服务写库失败约 10 秒（暂时把 orders 表改名）：")
+    source, counted = signal_while(average, t.orders_table_missing, 15)
+    check("隔一会儿重试，恢复后补下，只有一笔订单，只计数一次", (len(strategy_order(source)), counted), (1, 1))
+    cancel_out(source)
+    settle()
+    check_threshold("  重试没有让均线算错", average)
+    settle()
+
+    print("策略下单时，订单已落库，但撮合超时（冻结全部撮合引擎）：")
+    before = gateway_log().count("was already accepted")
+    source, counted = signal_while(average, lambda: t.frozen(t.engine_processes().values()), 12)
+    check("返回 504 和订单号：当作已下单，不再重试", (gateway_log().count("was already accepted") - before,
+                                      len(strategy_order(source)), counted), (1, 1, 1))
+    t.wait_for(lambda: t.sql(f"SELECT status FROM orders WHERE client_order_id = 'strategy-{source}'") == [["NEW"]], 40)
+    check("  对账程序随后更正了状态", t.sql(f"SELECT status FROM orders WHERE client_order_id = 'strategy-{source}'"), [["NEW"]])
     cancel_out(source)
 
 
@@ -216,14 +242,10 @@ def test_strategy_timeout():
         time.sleep(6)
     check("超时后重试成功，只下了一笔订单", len(strategy_order(loud, 40)), 1)
     check("引擎没有重启", t.restarts("strategy"), before)
-    # 超时的那次请求已经发出，引擎恢复后照样处理；加上重试，同一笔成交算了两次
-    price = int(t.sql(f"SELECT price FROM trades WHERE id = {loud}")[0][0])
-    average.now()
-    average.value += truncated(price - average.value, 8)
     cancel_out(loud)
     settle()
-    check_threshold("同一笔成交在引擎里算了两次均线（按两次推算才相符）", average)
-    t.question("策略引擎不按成交号去重：超时重试会让同一笔成交算两次均线")
+    # 超时的那次请求已经发出，引擎恢复后照样处理，加上重试共两次
+    check_threshold("同一笔成交只算一次均线", average)
 
 
 def strategy_process():
@@ -362,12 +384,9 @@ def test_load_failure():
     t.wait_for(lambda: "snapshot image closed before end of stream" in strategy_log(), 60)
     check("发现快照不完整，报错，没有带着读了一半的状态运行", "failed to start service=0" in strategy_log() and
           "role changed" not in strategy_log(), True)
-    time.sleep(20)
-    if t.restarts("strategy")["strategy-0"] == before["strategy-0"] + 1:
-        ready = t.kubectl("get", "pod", "strategy-0", "-o", "jsonpath={.status.containerStatuses[0].ready}")
-        t.question(f"引擎启动失败后进程没有退出，Pod 的 ready 仍是 {ready}，Kubernetes 不会重启它，要人工处理")
-        t.kubectl("exec", "strategy-0", "--", "sh", "-c", "kill -TERM 1")
-        t.wait_for(lambda: t.restarts("strategy")["strategy-0"] == before["strategy-0"] + 2, 60)
+    t.wait_for(lambda: t.restarts("strategy")["strategy-0"] >= before["strategy-0"] + 2, 150)
+    check("工作线程退出后进程还在，存活检查发现没有心跳，自动重启", t.restarts("strategy"),
+          {"strategy-0": before["strategy-0"] + 2})
     t.kubectl("wait", "--for=condition=Ready", "pod/strategy-0", "--timeout=120s")
     settle(180)
     check_threshold("再次重启后读到完整的快照，均线正确", average)
