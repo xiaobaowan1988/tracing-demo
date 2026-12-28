@@ -2,14 +2,17 @@
 """order-service 的业务测试，用例按 coverage.py 报告里没走到的代码补齐。只用于测试环境。
 
   test-order-service.py            正常、异常和并发用例
-  test-order-service.py --faults   再加上故障用例：短暂冻结撮合引擎，触发超时和 leader 切换。要在集群节点上用 root 运行
+  test-order-service.py --faults   再加上故障用例：短暂让写库失败，冻结撮合引擎来触发超时和 leader 切换。要在集群节点上用 root 运行
 
-每个用例都核对接口返回和数据库，不只是把代码跑一遍。规则不明确的地方不判对错，列为“待确认”。
+全部请求都走集群里的真实调用链，不用模拟对象，故障也在真实的 MySQL、Redis 和引擎上制造。
+每个用例都核对接口返回和数据库；带 TraceID 的用例还到 SkyWalking 核对调用链：该经过的都经过，不该经过的没有经过。
+规则不明确的地方不判对错，列为“待确认”。
 用 ETH-USDT 测试，标记为 STRATEGY 以免触发策略下单。
 """
 import argparse
 import contextlib
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -23,7 +26,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 NAMESPACE, SYMBOL, PRICE = "demo", "ETH-USDT", 3000
-failures, questions = [], []
+failures, questions, traces = [], [], []
+
+# 调用链上的 span
+API, PLACE, INSERT = "POST:/api/orders", "OrderService.place", "OrderService.insert"
+MATCHING = ["Aeron/NewOrder", "Aeron/matching/NewOrder"]
+BOOKED = [API, PLACE, INSERT, "OrderRepository.insert", *MATCHING, "OrderService.decode", "OrderRepository.applyExecution"]
+PUBLISHED = ["OrderService.publish", "Kafka/trades/Producer", "Kafka/trades/Consumer/strategy-gateway",
+             "TradeListener.onTrade", "MongoDB/MixedBulkWriteOperation", "Aeron/strategy/TradeTick"]
 
 
 def kubectl(*arguments):
@@ -31,9 +41,31 @@ def kubectl(*arguments):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
 
-def http(method, path="", body=None):
+def load_apm_verify():
+    """apm-demo 自带的 tracing/verify.py：复用它的请求头和 trace 查询。"""
+    spec = importlib.util.spec_from_file_location("apm_verify",
+                                                  os.path.join(os.environ["APM_DEMO"], "tracing/verify.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.OAP = f"http://{cluster_ip('skywalking', 'skywalking-oap')}:12800/graphql"
+    return module
+
+
+def cluster_ip(namespace, service):
+    return subprocess.check_output(["kubectl", "-n", namespace, "get", "svc", service,
+                                    "-o", "jsonpath={.spec.clusterIP}"], text=True)
+
+
+def expect_trace(name, passed, skipped=(), failed=()):
+    """登记一条要核对的 trace，返回它的 TraceID。passed 必须有，skipped 必须没有，failed 必须有而且标记为出错。"""
+    traces.append((name, str(uuid.uuid4()), set(passed) | set(failed), set(skipped), set(failed)))
+    return traces[-1][1]
+
+
+def http(method, path="", body=None, trace=None):
     data = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
-    request = urllib.request.Request(BASE + path, data, {"Content-Type": "application/json"}, method=method)
+    headers = {"Content-Type": "application/json", **(APM.sw8(trace) if trace else {})}
+    request = urllib.request.Request(BASE + path, data, headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=40) as response:
             return response.status, json.load(response)
@@ -46,8 +78,8 @@ def request(side, qty, price=PRICE, **fields):
             "source": "STRATEGY", **fields}
 
 
-def place(side, qty, price=PRICE, **fields):
-    status, result = http("POST", body=request(side, qty, price, **fields))
+def place(side, qty, price=PRICE, trace=None, **fields):
+    status, result = http("POST", body=request(side, qty, price, **fields), trace=trace)
     if status != 200:
         raise AssertionError(f"下单失败 {status} {result}")
     return result
@@ -105,21 +137,23 @@ def test_validation():
     for name, change in {
         "没有 clientOrderId": {"clientOrderId": None}, "没有 side": {"side": None},
         "价格为 0": {"price": 0}, "价格为负": {"price": -1}, "数量为 0": {"qty": 0}, "数量为负": {"qty": -1},
+        "clientOrderId 超过 64 个字符": {"clientOrderId": (uuid.uuid4().hex * 3)[:65]},
         "交易对不存在": {"symbol": "XXX-USDT"}, "没有交易对": {"symbol": None}, "side 不是 BUY/SELL": {"side": "HOLD"},
     }.items():
         body = {**request("BUY", 1), **change}
-        status, _ = http("POST", body=body)
+        trace = expect_trace(name, [API], [INSERT, *MATCHING])
+        status, _ = http("POST", body=body, trace=trace)
         check(f"{name}：返回 400，不落库", (status, rows(body["clientOrderId"])), (400, 0))
     check("请求不是 JSON：返回 400", http("POST", body=b"{oops")[0], 400)
 
 
 def test_matching():
     print("撮合结果：")
-    maker = place("SELL", 5)
+    maker = place("SELL", 5, trace=expect_trace("没有对手盘", BOOKED, PUBLISHED))
     check("没有对手盘：全部挂单", (maker["status"], maker["remaining"], maker["trades"]), ("NEW", 5, []))
     check("  数据库一致", state(maker["orderId"]), ("NEW", 5))
 
-    taker = place("BUY", 2)
+    taker = place("BUY", 2, trace=expect_trace("成交", BOOKED + PUBLISHED))
     check("吃掉一部分挂单：主动方全部成交", (taker["status"], taker["remaining"]), ("FILLED", 0))
     check("  成交对手、价格、数量正确", [(t["makerOrderId"], t["price"], t["qty"]) for t in taker["trades"]],
           [(maker["orderId"], PRICE, 2)])
@@ -148,16 +182,18 @@ def test_matching():
 def test_query():
     print("查询：")
     order = place("SELL", 1)
-    status, found = http("GET", f"/{order['orderId']}")
+    reading = ["GET:/api/orders/{id}", "OrderService.get", "OrderRepository.find"]
+    status, found = http("GET", f"/{order['orderId']}", trace=expect_trace("查询订单", reading))
     check("查到刚下的单", (status, found.get("status"), found.get("price"), found.get("qty")), (200, "NEW", PRICE, 1))
-    check("订单不存在：返回 404", http("GET", "/999999999")[0], 404)
+    check("订单不存在：返回 404", http("GET", "/999999999", trace=expect_trace("查询不存在的订单", reading))[0], 404)
     place("BUY", 1)
 
 
 def test_idempotency():
     print("查重和并发：")
     body = request("SELL", 1)
-    first, second = http("POST", body=body), http("POST", body=body)
+    first = http("POST", body=body)
+    second = http("POST", body=body, trace=expect_trace("重复下单", [API, PLACE, "Lettuce/SET"], [INSERT, *MATCHING]))
     check("同一个 clientOrderId 第二次被拒，只有一笔订单", (first[0], second[0], rows(body["clientOrderId"])), (200, 400, 1))
     place("BUY", 1)
 
@@ -179,11 +215,52 @@ def test_idempotency():
     check("  每笔订单：成交量 + 剩余量 = 下单量", wrong, [])
     place("SELL", 10)
 
-    body = request("SELL", 1, clientOrderId=(uuid.uuid4().hex * 3)[:65])
-    first, retry = http("POST", body=body)[0], http("POST", body=body)[0]
-    if first >= 500:
-        question(f"clientOrderId 超过 64 个字符：第一次返回 {first}，重试返回 {retry}（重复），"
-                 f"而数据库里有 {rows(body['clientOrderId'])} 笔订单。落库失败后，这个单号还被 Redis 占用 24 小时")
+    body = request("SELL", 1)
+    http("POST", body=body)
+    kubectl("exec", "deploy/redis", "--", "redis-cli", "DEL", f"order:client-id:{body['clientOrderId']}")
+    check("Redis 的查重记录丢失后重复下单：仍返回 400，只有一笔订单",
+          (http("POST", body=body, trace=expect_trace("查重记录丢失后重复下单", [API, PLACE],
+                                                      [*MATCHING, "Lettuce/DEL"], ["OrderRepository.insert"]))[0],
+           rows(body["clientOrderId"])), (400, 1))
+    place("BUY", 1)
+
+
+def test_insert_failure():
+    print("写库失败（暂时把 orders 表改名）：")
+    body = request("SELL", 1)
+    with orders_table_missing():
+        failed = http("POST", body=body, trace=expect_trace(
+            "写库失败", [API, "Lettuce/DEL"], MATCHING, [PLACE, INSERT, "OrderRepository.insert"]))[0]
+    check("写库失败返回 500", failed, 500)
+    check("恢复后用同一个单号重试成功", (http("POST", body=body)[0], rows(body["clientOrderId"])), (200, 1))
+    place("BUY", 1)
+
+
+    print("写库失败，同时 Redis 也删不掉单号（暂时禁用 DEL）：")
+    body = request("SELL", 1)
+    with orders_table_missing(), redis_delete_denied():
+        failed = http("POST", body=body, trace=expect_trace(
+            "写库和释放单号都失败", [API], MATCHING, [PLACE, INSERT, "OrderRepository.insert", "Lettuce/DEL"]))[0]
+    check("返回 500，不进入撮合", failed, 500)
+    check("单号没能释放，重试被当作重复拒绝，不会多下单", (http("POST", body=body)[0], rows(body["clientOrderId"])), (400, 0))
+
+
+@contextlib.contextmanager
+def orders_table_missing():
+    sql("RENAME TABLE orders TO orders_renamed_by_test")
+    try:
+        yield
+    finally:
+        sql("RENAME TABLE orders_renamed_by_test TO orders")
+
+
+@contextlib.contextmanager
+def redis_delete_denied():
+    kubectl("exec", "deploy/redis", "--", "redis-cli", "ACL", "SETUSER", "default", "-del")
+    try:
+        yield
+    finally:
+        kubectl("exec", "deploy/redis", "--", "redis-cli", "ACL", "SETUSER", "default", "+@all")
 
 
 def test_default_source():
@@ -241,7 +318,9 @@ def test_timeout():
     maker, body, before = place("SELL", 3), request("BUY", 3), restarts()
     with frozen(engine_processes().values()):
         started = time.time()
-        status, _ = http("POST", body=body)
+        status, _ = http("POST", body=body, trace=expect_trace(
+            "撮合超时", [API, "OrderRepository.insert", *MATCHING, "OrderRepository.markUnknown"],
+            ["OrderRepository.applyExecution", *PUBLISHED], [PLACE]))
         elapsed = time.time() - started
     order_id = int(sql(f"SELECT id FROM orders WHERE client_order_id = '{body['clientOrderId']}'")[0][0])
     check("返回 504，在 5 秒左右放弃", (status, 4.5 < elapsed < 8), (504, True))
@@ -281,8 +360,6 @@ def test_leader_failover():
     print(f"        {old} → {leader()}，{codes.count(504)} 笔超时，{codes.count(200)} 笔成功")
     check("切换后订单簿没有丢：之前的挂单还能成交", [t["makerOrderId"] for t in place("BUY", 2)["trades"]],
           [maker["orderId"]])
-
-
     # 停顿超过 10 秒的节点会被 Aeron 终止，由 Kubernetes 重启后重新加入
     deadline = time.time() + 60
     while time.time() < deadline and restarts()[old] == before[old]:
@@ -296,17 +373,36 @@ def restarts():
     return {p["metadata"]["name"]: p["status"]["containerStatuses"][0]["restartCount"] for p in pods}
 
 
+def check_traces():
+    print("调用链（SkyWalking）：")
+    deadline = time.time() + 60
+    for name, trace_id, passed, skipped, failed in traces:
+        while True:
+            spans = APM.query_spans(trace_id)
+            names = {span["endpointName"] for span in spans}
+            errors = {span["endpointName"] for span in spans if span["isError"]}
+            if passed <= names and failed <= errors or time.time() > deadline:
+                break
+            time.sleep(1)
+        check(f"{name}  {trace_id}",
+              {"缺少": sorted(passed - names), "不该有": sorted(skipped & names), "没有标记出错": sorted(failed - errors)},
+              {"缺少": [], "不该有": [], "没有标记出错": []})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--faults", action="store_true")
     arguments = parser.parse_args()
-    global BASE
-    BASE = f"http://{kubectl('get', 'svc', 'order-service', '-o', 'jsonpath={.spec.clusterIP}')}:8081/api/orders"
+    global BASE, APM
+    BASE, APM = f"http://{cluster_ip(NAMESPACE, 'order-service')}:8081/api/orders", load_apm_verify()
+    # 被终止时也要执行 finally，把 MySQL、Redis 和引擎恢复
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     drain()
     tests = [test_validation, test_matching, test_query, test_idempotency, test_default_source]
-    for test in tests + ([test_timeout, test_leader_failover] if arguments.faults else []):
+    for test in tests + ([test_insert_failure, test_timeout, test_leader_failover] if arguments.faults else []):
         test()
     drain()
+    check_traces()
     print(f"\n失败 {len(failures)} 项，待确认 {len(questions)} 项")
     sys.exit(bool(failures))
 

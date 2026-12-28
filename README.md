@@ -53,14 +53,23 @@ export APM_DEMO=/path/to/apm-demo
 
 ### 按报告补测试
 
-`scripts/test-order-service.py` 是按报告里没走到的代码补出来的业务测试，每个用例都核对接口返回和数据库：
+`scripts/test-order-service.py` 是按报告里没走到的代码补出来的业务测试。全部请求都走集群里的真实调用链，不用模拟对象：
 
 ```bash
+export APM_DEMO=/path/to/apm-demo
 ./scripts/test-order-service.py            # 正常、异常、查重和并发
-./scripts/test-order-service.py --faults   # 再加上撮合超时和 leader 切换，在集群节点上用 root 运行
+./scripts/test-order-service.py --faults   # 再加上写库失败、撮合超时和 leader 切换，在集群节点上用 root 运行
 ```
 
-跑完后 `OrderController`、`OrderService`、`OrderRepository` 的分支全部走过。规则不明确的地方不判对错，列为“待确认”。目前有 1 项失败，是业务代码的问题：不传 `symbol` 返回 500，而不是 400。
+每个用例都核对接口返回和数据库。主要用例还带着自己的 TraceID，最后到 SkyWalking 核对调用链（例如参数错误时没有写库、
+写库失败时没有进入撮合），并打印 TraceID，可以直接在界面上搜索。
+
+`--faults` 在真实中间件上制造故障，期间其他人也不能下单：暂时把 `orders` 表改名、禁用 Redis 的 `DEL`、冻结引擎进程，结束后恢复。
+
+跑完后 `OrderController`、`OrderService`、`OrderRepository` 的分支和行全部走过。
+
+规则不明确的地方不判对错，列为“待确认”。目前有 1 项：撮合超时的订单可能已经在引擎里成交，而数据库里没有，代码里没有对账逻辑。
+需要 `apm-demo` 的 `claude/order-validation` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
 
 不要同时冻结全部引擎超过 10 秒：Aeron 会终止它们，而演示的引擎没有持久卷，重启后订单簿清空、成交号从 1 开始，与 MySQL 里的记录冲突。
 
