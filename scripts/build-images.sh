@@ -11,6 +11,7 @@ done
 # 自研的 agent 插件和引擎的旁路追踪
 docker build -q -t demo/skywalking-agent:v1 --target agent -f "$APM_DEMO/tracing/docker/Dockerfile" "$APM_DEMO/tracing"
 docker build -q -t demo/trace-tailer:v1 --target app --build-arg MODULE=trace-tailer -f "$APM_DEMO/tracing/docker/Dockerfile" "$APM_DEMO/tracing"
+docker build -q -t demo/reconciler:v1 --target app --build-arg MODULE=reconciler -f "$APM_DEMO/tracing/docker/Dockerfile" "$APM_DEMO/tracing"
 [ "${1:-}" = --no-import ] && exit 0
 # 其余镜像由 kubelet 自己拉取
-for i in demo/{order-service,matching-engine,strategy-gateway,strategy-engine,skywalking-agent,trace-tailer}:v1; do docker save "$i" | $CTR images import --local -; done
+for i in demo/{order-service,matching-engine,strategy-gateway,strategy-engine,skywalking-agent,trace-tailer,reconciler}:v1; do docker save "$i" | $CTR images import --local -; done

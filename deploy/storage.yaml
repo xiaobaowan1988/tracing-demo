@@ -1,0 +1,57 @@
+# 撮合引擎和 MySQL 的持久卷，数据在节点的 /var/lib/demo-data。
+# hostPath 只适合单节点演示；生产上去掉这些 PersistentVolume，把 storageClassName 换成集群里的
+apiVersion: v1
+kind: Namespace
+metadata: { name: demo }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: demo-matching-0 }
+spec:
+  storageClassName: demo-local
+  capacity: { storage: 5Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef: { namespace: demo, name: data-matching-0 }
+  hostPath: { path: /var/lib/demo-data/matching-0, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: demo-matching-1 }
+spec:
+  storageClassName: demo-local
+  capacity: { storage: 5Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef: { namespace: demo, name: data-matching-1 }
+  hostPath: { path: /var/lib/demo-data/matching-1, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: demo-matching-2 }
+spec:
+  storageClassName: demo-local
+  capacity: { storage: 5Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef: { namespace: demo, name: data-matching-2 }
+  hostPath: { path: /var/lib/demo-data/matching-2, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: demo-mysql }
+spec:
+  storageClassName: demo-local
+  capacity: { storage: 5Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef: { namespace: demo, name: mysql-data }
+  hostPath: { path: /var/lib/demo-data/mysql, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: mysql-data, namespace: demo }
+spec:
+  storageClassName: demo-local
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 5Gi } }

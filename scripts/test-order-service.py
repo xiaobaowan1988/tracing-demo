@@ -304,7 +304,8 @@ def frozen(pids):
         yield
     finally:
         for pid in pids:
-            os.kill(pid, signal.SIGCONT)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
         os.killpg(watchdog.pid, signal.SIGTERM)
         watchdog.wait()
 
@@ -331,7 +332,7 @@ def test_timeout():
     check("订单标记为 UNKNOWN，等待对账", state(order_id), ("UNKNOWN", 3))
     check("同一个 clientOrderId 重试会被拒，不会重复下单", http("POST", body=body)[0], 400)
     check("引擎恢复后能继续下单", wait_until_matching(), True)
-    # 演示的引擎没有持久卷，三个节点一起重启会丢掉订单簿，成交号也从头开始，之后的结果都不可信
+    # 只冻结 6 秒，不应该触发 Aeron 终止节点
     check("引擎没有重启", restarts(), before)
     # 挂单还在不在，只有引擎知道：再买一笔看能否成交
     probe = place("BUY", 3)

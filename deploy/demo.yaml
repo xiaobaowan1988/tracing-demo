@@ -9,6 +9,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: mysql, namespace: demo }
 spec:
+  strategy: { type: Recreate }        # 两个实例不能同时使用一份数据
   selector: { matchLabels: { app: mysql } }
   template:
     metadata: { labels: { app: mysql } }
@@ -24,8 +25,12 @@ spec:
             - { name: MYSQL_PASSWORD, value: exchange }
           # 初始化阶段的临时实例不监听 TCP，不会被误判为就绪
           readinessProbe: { tcpSocket: { port: 3306 }, periodSeconds: 5 }
-          volumeMounts: [{ name: init, mountPath: /docker-entrypoint-initdb.d }]
-      volumes: [{ name: init, configMap: { name: mysql-init } }]
+          volumeMounts:
+            - { name: init, mountPath: /docker-entrypoint-initdb.d }
+            - { name: data, mountPath: /var/lib/mysql }
+      volumes:
+        - { name: init, configMap: { name: mysql-init } }
+        - { name: data, persistentVolumeClaim: { claimName: mysql-data } }
 ---
 apiVersion: v1
 kind: Service
@@ -98,8 +103,17 @@ spec:
           env:
             - { name: CLUSTER_NODE_ID, valueFrom: { fieldRef: { fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']" } } }
             - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
-          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+          volumeMounts:
+            - { name: shm, mountPath: /dev/shm }
+            - { name: data, mountPath: /app/cluster-data }      # Raft 日志和快照
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 512Mi } }]
+  # 与 storage.yaml 里的 mysql-data 必须同时保留或同时清空：只留一边，订单号或成交号会对不上
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        storageClassName: demo-local
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 5Gi } }
 ---
 apiVersion: v1
 kind: Service
@@ -260,10 +274,39 @@ spec:
             - { name: TAILER_SERVICE, value: matching-engine }
             - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
             - { name: OAP_ADDRESS, value: "http://skywalking-oap.skywalking:12800" }
-            # 演示环境的数据总是一起清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
+            # 演示环境的 SkyWalking 数据重启就清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
             - { name: TAILER_START, value: earliest }
           volumeMounts: [{ name: shm, mountPath: /dev/shm }]
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
+---
+# 对账：以撮合引擎的日志为准核对 MySQL，只报告差异，不写数据
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: reconciler, namespace: demo }
+spec:
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: reconciler } }
+  template:
+    metadata: { labels: { app: reconciler } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: reconciler
+          image: demo/reconciler:v1
+          imagePullPolicy: Never
+          env:
+            - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
+            - { name: DB_URL, value: "jdbc:mysql://mysql:3306/exchange" }
+            - { name: DB_USER, value: exchange }
+            - { name: DB_PASSWORD, value: exchange }
+          readinessProbe: { httpGet: { path: /, port: 8083 }, periodSeconds: 5 }
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+      volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: reconciler, namespace: demo }
+spec: { selector: { app: reconciler }, ports: [{ port: 8083 }] }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -283,7 +326,7 @@ spec:
             - { name: TAILER_SERVICE, value: strategy-engine }
             - { name: CLUSTER_HOSTS, value: "strategy-0.strategy.demo.svc.cluster.local" }
             - { name: OAP_ADDRESS, value: "http://skywalking-oap.skywalking:12800" }
-            # 演示环境的数据总是一起清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
+            # 演示环境的 SkyWalking 数据重启就清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
             - { name: TAILER_START, value: earliest }
           volumeMounts: [{ name: shm, mountPath: /dev/shm }]
       volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
