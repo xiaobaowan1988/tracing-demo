@@ -31,7 +31,7 @@ python3 $APM_DEMO/tracing/order_trace.py 12 \
 
 ## 分支覆盖率（测试环境）
 
-trace 能看到走了哪些方法，看不到方法里的 `if` 走了哪边。`scripts/coverage.py` 用 JaCoCo 统计总分支、已走、未走，并列出没走全的行：
+trace 能看到走了哪些方法，看不到方法里的 `if` 走了哪边。`scripts/coverage.py` 用 JaCoCo 统计总分支、已走、未走，并列出没走全和从未执行的行（`catch` 不算分支，只看分支数会漏掉）：
 
 ```bash
 export APM_DEMO=/path/to/apm-demo
@@ -50,6 +50,19 @@ export APM_DEMO=/path/to/apm-demo
 
 `install-k8s.sh` 面向没有 systemd 的沙箱，正常主机请按官方文档安装。
 接入已有集群时只需要 `plugin/apisix/` 和 `deploy/apisix/`，把其中的 OAP 地址换成自己的。
+
+### 按报告补测试
+
+`scripts/test-order-service.py` 是按报告里没走到的代码补出来的业务测试，每个用例都核对接口返回和数据库：
+
+```bash
+./scripts/test-order-service.py            # 正常、异常、查重和并发
+./scripts/test-order-service.py --faults   # 再加上撮合超时和 leader 切换，在集群节点上用 root 运行
+```
+
+跑完后 `OrderController`、`OrderService`、`OrderRepository` 的分支全部走过。规则不明确的地方不判对错，列为“待确认”。目前有 1 项失败，是业务代码的问题：不传 `symbol` 返回 500，而不是 400。
+
+不要同时冻结全部引擎超过 10 秒：Aeron 会终止它们，而演示的引擎没有持久卷，重启后订单簿清空、成交号从 1 开始，与 MySQL 里的记录冲突。
 
 ## 入口网关
 

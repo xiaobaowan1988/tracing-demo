@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""统计业务代码的分支：总共多少、走过多少、哪些没走过。只用于测试环境。
+"""统计业务代码的分支：总共多少、走过多少、哪些行没执行过。只用于测试环境。
 
   coverage.py on                  给业务服务挂上 JaCoCo（会重启一次）
   coverage.py report [--reset]    随时导出报告，不重启；--reset 导出后清零，用来单独统计下一个场景
@@ -153,31 +153,42 @@ def print_report(name, executions, classes):
     if "does not match" in result.stdout + result.stderr:
         sys.exit(f"类文件与运行中的不一致，覆盖率不可信：\n{result.stdout}{result.stderr}")
 
-    rows, partial = [], []
+    rows, partial, unexecuted = [], [], []
     for package in ET.parse(xml).getroot().iter("package"):
         for file in package.findall("sourcefile"):
             count = next((c for c in file.findall("counter") if c.get("type") == "BRANCH"), None)
-            if count is None:
-                continue
-            missed, covered = int(count.get("missed")), int(count.get("covered"))
-            rows.append((file.get("name"), missed + covered, covered, missed))
+            if count is not None:
+                missed, covered = int(count.get("missed")), int(count.get("covered"))
+                rows.append((file.get("name"), missed + covered, covered, missed))
             source = next((p for p in (os.path.join(s, package.get("name"), file.get("name")) for s in sources)
                            if os.path.exists(p)), None)
             text = open(source, encoding="utf-8").read().splitlines() if source else []
+            previous_red = False
             for line in file.findall("line"):
-                if int(line.get("mb")):
-                    number = int(line.get("nr"))
-                    partial.append((file.get("name"), number, int(line.get("mb")), int(line.get("cb")),
-                                    text[number - 1].strip() if number <= len(text) else ""))
+                number = int(line.get("nr"))
+                code = text[number - 1].strip() if number <= len(text) else ""
+                red = line.get("ci") == "0"
+                if red and previous_red:
+                    unexecuted[-1][2] = number
+                elif red:
+                    unexecuted.append([file.get("name"), number, number, code])
+                elif int(line.get("mb")):
+                    partial.append((file.get("name"), number, int(line.get("mb")), code))
+                previous_red = red
     print(f"\n{name}\n  {'总分支':>4} {'已走':>4} {'未走':>4}")
     for file, total, covered, missed in sorted(rows, key=lambda r: -r[3]):
         print(f"  {total:7} {covered:6} {missed:6}  {file}")
     total, covered = sum(r[1] for r in rows), sum(r[2] for r in rows)
     print(f"  {total:7} {covered:6} {total - covered:6}  合计" + (f"，走过 {covered / total:.0%}" if total else ""))
     if partial:
-        print("  没走全的行：")
-        for file, number, missed, covered, text in partial:
-            print(f"    {file}:{number}  {'从未执行' if not covered else f'还差 {missed} 个分支'}  {text}")
+        print("  执行过，但分支没走全的行：")
+        for file, number, missed, code in partial:
+            print(f"    {file}:{number}  还差 {missed} 个分支  {code}")
+    if unexecuted:
+        # catch 不算分支，只看分支数会漏掉它们
+        print("  从未执行的行：")
+        for file, first, last, code in unexecuted:
+            print(f"    {file}:{first}{'' if first == last else f'-{last}'}  {code}")
     print(f"  逐行报告：{os.path.join(directory, 'html', 'index.html')}")
 
 
@@ -249,7 +260,8 @@ def engine(node):
         kubectl("delete", "pod", pod, "--ignore-not-found")
     classes = os.path.join(directory, "classes")
     unpack(app, classes, skip=("LogTool",))
-    shutil.rmtree(os.path.join(classes, "BOOT-INF/lib"), ignore_errors=True)
+    # 公共模块在业务服务的报告里统计
+    shutil.rmtree(os.path.join(classes, "com"), ignore_errors=True)
     print_report(name, [execution], classes)
 
 
