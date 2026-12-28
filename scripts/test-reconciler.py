@@ -290,6 +290,15 @@ def test_kafka(crashed):
     """crashed 是之前写库失败的成交，它们也没有发到 Kafka。"""
     print("Kafka 停机 2 分多钟，数据也被清空：")
     t.drain()
+    early = None
+    if not crashed:
+        # 先有一笔没发出去的，再正常成交几笔：后面这些虽然发过了，也不能因为前面缺一笔而重发
+        t.place("SELL", 1)
+        body = t.request("BUY", 1)
+        with t.frozen(t.engine_processes().values()):
+            t.http("POST", body=body)
+        t.wait_for(lambda: t.state(t.order_id_of(body)) == ("FILLED", 0), 40)
+        early = int(t.sql(f"SELECT id FROM trades WHERE taker_order_id = {t.order_id_of(body)}")[0][0])
     t.place("SELL", 1)
     control = t.place("BUY", 1, source=None)["trades"][0]["tradeId"]
     t.wait_for(lambda: signals([control]), 30)
@@ -315,6 +324,8 @@ def test_kafka(crashed):
         check("Kafka 停机不影响补写 MySQL", (t.state(timed_out), bool(report()["kafka"]["error"])),
               (("FILLED", 0), True))
         lost[int(t.sql(f"SELECT id FROM trades WHERE taker_order_id = {timed_out}")[0][0])] = "USER"
+        if early:
+            lost[early] = "STRATEGY"
         # order-service 重试 120 秒后放弃，这时消息才真的丢了
         time.sleep(max(0, started + 130 - time.time()))
     finally:
@@ -329,7 +340,7 @@ def test_kafka(crashed):
     set_repair(False)
     t.wait_for(lambda: len(report().get("kafka", {}).get("missing", [])) == len(lost), 200)
     time.sleep(3)
-    check("只报告时：查出全部 21 笔，不多不少", {m["id"] for m in report()["kafka"]["missing"]}, lost.keys())
+    check(f"只报告时：查出全部 {len(lost)} 笔，不多不少", {m["id"] for m in report()["kafka"]["missing"]}, lost.keys())
     found = messages()
     check("  没有发送", found.keys() & lost.keys(), set())
     before = len(found)
@@ -350,7 +361,7 @@ def test_kafka(crashed):
     t.wait_for(lambda: report().get("caughtUp") and not report()["kafka"]["missing"], 60)
     time.sleep(10)
     found = messages()
-    check("21 笔都补上，每笔只发一次", {i: len(found.get(i, [])) for i in lost}, dict.fromkeys(lost, 1))
+    check(f"{len(lost)} 笔都补上，每笔只发一次", {i: len(found.get(i, [])) for i in lost}, dict.fromkeys(lost, 1))
     check("  带补发标记，来源正确", {i: (found[i][0].get("replayed"), found[i][0]["source"]) for i in lost if i in found},
           {i: (True, source) for i, source in lost.items()})
     check("正常送到的没有重复发送", (len(found[normal]), "replayed" in found[normal][0]), (1, False))

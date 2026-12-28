@@ -73,7 +73,7 @@ export APM_DEMO=/path/to/apm-demo
 
 跑完后 `order-service` 自己的代码，分支和行全部走过。报告里只剩公共模块 `Protocol` 中引擎和策略服务使用的编码方法。
 
-下单接口的状态码：400 是参数不对或单号重复，500 是没能落库，都可以确定没有下单（400 的单号重复除外，订单早就在了）。
+下单接口的状态码：400 是参数不对或单号重复，500 是没能落库，可以用同一个单号重试。
 落库之后的任何失败都返回 504 和 `orderId`，表示结果未确认：可能已经成交，也可能没进入引擎。客户端应该用 `orderId` 查询，
 状态 `UNKNOWN` 会由下面的对账程序更正。规则不明确的地方不判对错，会列为“待确认”，目前没有。
 需要 `apm-demo` 的 `claude/gateway-recovery` 或更新的版本，更早的版本有 `clientOrderId` 和 `symbol` 校验的问题，会失败。
@@ -121,7 +121,7 @@ curl -s localhost:8083 | jq .differences      # 当前的差异；同时写在 r
 `strategy-gateway` 收到补发的成交只存行情，不据此下单。接口的 `kafka.missing` 是还没补上的，补发记录在 `reconciler_repairs` 里，`type` 是 `message`。
 
 - 只补数据库里已经有的成交，保证下游收到消息时能查到。`source` 取自 `orders.source`，升级前的订单没有记录，写 `UNKNOWN`。
-- 确认发到哪一笔，记在 `reconciler_published` 表里，之前的不再核对，所以消息过期或主题被清空都不会把旧成交重发一遍。
+- 核对到哪一笔记在 `reconciler_published` 表里，其中还没发出去的记在 `reconciler_unpublished` 表里，其余的不再核对，所以消息过期或主题被清空都不会把旧成交重发一遍。
   第一次启用时从当时最新的成交算起，更早丢的消息不补。
 - 极端情况下可能重复发送，其他消费者要按 `tradeId` 去重，并自己决定怎么处理 `replayed`。
 - 只保证消息到了 Kafka，不管消费者有没有处理成功。
