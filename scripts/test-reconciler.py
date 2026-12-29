@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -25,8 +26,16 @@ PRICE, check = t.PRICE, t.check
 
 
 def report():
-    with urllib.request.urlopen(f"http://{t.cluster_ip(t.NAMESPACE, 'reconciler')}:8083/", timeout=10) as response:
-        return json.load(response)
+    # 刚重启时端口还没有打开
+    for remaining_tries in range(30, -1, -1):
+        try:
+            with urllib.request.urlopen(f"http://{t.cluster_ip(t.NAMESPACE, 'reconciler')}:8083/",
+                                        timeout=10) as response:
+                return json.load(response)
+        except urllib.error.URLError:
+            if not remaining_tries:
+                raise
+            time.sleep(1)
 
 
 def differences(result=None):
@@ -245,12 +254,14 @@ def test_replaced_log():
           f"('{name}', '{t.SYMBOL}', 'BUY', 1, 1, 1, 'NEW', NOW() - INTERVAL 1 DAY)")
     t.sql("UPDATE reconciler_progress SET log_id = log_id + 1")
     order_id = t.order_id_of({"clientOrderId": name})
-    t.kubectl("rollout", "restart", "deployment/reconciler")
-    t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
-    t.wait_for(lambda: ("order", order_id) in differences(), 60)
-    time.sleep(5)
-    check("停止写入，订单没有被改", (report()["repair"], t.state(order_id)), ("halted", ("NEW", 1)))
-    t.sql("UPDATE reconciler_progress SET log_id = log_id - 1")
+    try:
+        t.kubectl("rollout", "restart", "deployment/reconciler")
+        t.kubectl("rollout", "status", "deployment/reconciler", "--timeout=120s")
+        t.wait_for(lambda: ("order", order_id) in differences(), 60)
+        time.sleep(5)
+        check("停止写入，订单没有被改", (report()["repair"], t.state(order_id)), ("halted", ("NEW", 1)))
+    finally:
+        t.sql("UPDATE reconciler_progress SET log_id = log_id - 1")
     t.wait_for(lambda: t.state(order_id)[0] == "REJECTED", 20)
     check("恢复后继续处理", t.state(order_id), ("REJECTED", 1))
 
