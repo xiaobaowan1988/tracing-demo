@@ -31,7 +31,7 @@ python3 $APM_DEMO/tracing/order_trace.py 12 \
 
 ## 分支覆盖率（测试环境）
 
-trace 能看到走了哪些方法，看不到方法里的 `if` 走了哪边。`scripts/coverage.py` 用 JaCoCo 统计总分支、已走、未走，并列出没走全和从未执行的行（`catch` 不算分支，只看分支数会漏掉）：
+某一次请求走了哪些分支，看 trace 里的“执行过程”。要知道**还有哪些分支从没走过**，用 `scripts/coverage.py`，它用 JaCoCo 统计总分支、已走、未走，并列出没走全和从未执行的行（`catch` 不算分支，只看分支数会漏掉）：
 
 ```bash
 export APM_DEMO=/path/to/apm-demo
@@ -96,6 +96,29 @@ export APM_DEMO=/path/to/apm-demo
 - `strategy-engine` 没有持久卷，Pod 重建后均线从头算，`strategy-tailer` 也要跟着重启，否则会漏掉一段引擎的 span。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
+
+## 执行过程：经过的类、语句和分支
+
+`deploy/demo.yaml` 里的 `SW_PLUGIN_BUSINESS_DETAIL_PACKAGES: com.example.apm` 让两个业务服务把每次请求经过的类、方法、语句、每个判断的结果和变量的值写进 span 的 `classes`、`detail` 标签，不改业务代码。格式和限制见 apm-demo 的 `tracing/README.md`。
+
+```bash
+./scripts/test-details.py            # 发真实请求，核对每种走法都如实记录；加 --show 打印全文
+```
+
+有没有漏记，用 JaCoCo 作对照。它认定执行过的每条语句、每个判断的真和假，trace 里都要找得到：
+
+```bash
+./scripts/coverage.py on --inject
+./scripts/test-details.py && ./scripts/coverage.py report --reset    # 清掉启动时执行的部分
+START=$(date +%s)
+./scripts/test-order-service.py --faults --inject
+./scripts/test-engines.py signals kafka_messages order_rejected strategy_timeout
+./scripts/coverage.py report
+./scripts/compare-details.py $START
+./scripts/coverage.py off
+```
+
+JaCoCo 统计整个进程，而 trace 只包含请求，所以连接保活、重连、启动和停机会被列为“trace 里没有的语句”，它们不属于任何请求。
 
 ## 对账
 

@@ -151,6 +151,8 @@ data:
   SW_PLUGIN_AERON_HANDOFF_CLASSES: "com.example.apm.common.ClusterGateway$Request"
   # 要显示在 trace 里的业务类。各服务共用这一份，不存在的类会被忽略
   SW_PLUGIN_BUSINESS_CLASSES: com.example.apm.order.OrderService,com.example.apm.order.OrderRepository,com.example.apm.strategygateway.TradeListener
+  # 记录这个包里所有类的执行过程：进入的类和方法、走过的语句、判断结果、局部变量
+  SW_PLUGIN_BUSINESS_DETAIL_PACKAGES: com.example.apm
 ---
 apiVersion: apps/v1
 kind: Deployment
