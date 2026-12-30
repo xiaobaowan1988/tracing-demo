@@ -113,6 +113,8 @@ def main():
     t.drain()
     for test in (test_tailer_restart, test_oap_frozen, test_log_replaced):
         if len(sys.argv) < 2 or test.__name__[5:] in sys.argv[1:]:
+            # 前一个场景会留下挂单
+            t.drain()
             test()
     t.drain()
     sys.exit(1 if t.failures else 0)
