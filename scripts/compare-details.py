@@ -20,9 +20,11 @@ spec = importlib.util.spec_from_file_location(
     "orders", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-order-service.py"))
 t = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(t)
-SERVICES = ("order-service", "strategy-gateway")
+SERVICES = ("order-service", "strategy-gateway", "matching-engine", "strategy-engine")
 TRACES = """query ($c: TraceQueryCondition) { data: queryTraces(condition: $c) { traces { spans {
   traceId segmentId spanId tags { key value } } } } }"""
+# 所有取到的 span，用来比对回报
+SPANS = {}
 SERVICE = """query { services: listServices(layer: "GENERAL") { id name } }"""
 DECLARATION = re.compile(r"(@.* )?((public|protected|private|static|final|abstract|sealed|non-sealed) )*"
                          r"(class|record|enum|interface) \w.*")
@@ -63,12 +65,41 @@ def recorded(service_id, start, end):
             if len(found) < 20:
                 break
     seen, truncated = defaultdict(set), 0
+    SPANS.update(spans)
     for span in spans.values():
         for tag in span["tags"]:
             if tag["key"] == "detail":
                 truncated += "后面的省略）" in tag["value"]
                 parse(tag["value"], seen)
     return seen, len({s["traceId"] for s in spans.values()}), truncated
+
+
+def replies(spans):
+    """引擎的执行过程是旁路重放得到的，与业务服务真正收到的回报比对：(比对了几条, [不一致的])。
+
+    同一次请求可能因为超时重试过，所以只要求每个收到的回报都能在重放结果里找到。
+    """
+    traces = defaultdict(lambda: (set(), set(), set()))
+    for span in spans:
+        tags = {tag["key"]: tag["value"] for tag in span["tags"]}
+        reports, signals, replayed = traces[span["traceId"]]
+        if "order.report" in tags:
+            reports.add(tags["order.report"])
+        if "reply" in tags:
+            replayed.add(tags["reply"])
+        # 策略服务没有把回报整条写进 span，从它的执行过程里取
+        signals.update(re.findall(r"long qty = reply\.getLong\(Signal\.QTY\);   → qty = (\d+)", tags.get("detail", "")))
+        for side, price, qty in re.findall(r"placeOrder\(tradeId=\d+, symbol=\S+, side=(\w+), price=(\d+), qty=(\d+)",
+                                           tags.get("detail", "")):
+            signals.add(f"side={side}, price={price}, qty={qty}")
+    count, wrong = 0, []
+    for trace, (reports, signals, replayed) in traces.items():
+        count += len(reports) + len(signals)
+        quantities = [r for r in replayed if r.startswith("Signal{")]
+        wrong += [f"{trace} {report}" for report in reports - replayed]
+        wrong += [f"{trace} 信号 {signal}" for signal in signals
+                  if not any(r.endswith(f"qty={signal}}}" if signal.isdigit() else signal + "}") for r in quantities)]
+    return count, wrong
 
 
 def parse(detail, seen):
@@ -180,10 +211,12 @@ def main():
                     if len(outcomes) < count and not text.startswith("try"):
                         wrong.append(f"{type_name}:{first}  JaCoCo 走过 {count} 个分支，trace 里 {len(outcomes)} 种结果 "
                                      f"{sorted(verdicts)}  {text[:90]}")
+    compared, different = replies(SPANS.values())
+    print(f"\n引擎回报：重放与真实的比对了 {compared} 条，不一致 {len(different)} 条", *different[:20], sep="\n  ")
     print(f"\n语句：JaCoCo 执行过 {matched + len(missing)} 条，trace 里有 {matched} 条\n分支：trace 里核对上 {branches} 个")
     print("\n分支对不上的语句：", *(wrong or ["无"]), sep="\n  ")
     print("\ntrace 里没有的语句：", *(missing or ["无"]), sep="\n  ")
-    sys.exit(bool(wrong or missing))
+    sys.exit(bool(wrong or missing or different))
 
 
 if __name__ == "__main__":

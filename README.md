@@ -93,7 +93,7 @@ export APM_DEMO=/path/to/apm-demo
 - 依赖的服务出错，`strategy-gateway` 从 1 秒到 30 秒逐步拉长间隔重试，约 5 分钟后放弃。期间后面的成交排队等待。
 - 放弃的消息，以及不是 JSON、交易对不存在、订单参数不对这类重试没有用的，原样转到 `trades-dlt` 主题，日志里有一条 `ERROR`。没有程序自动处理它们，要人工查看。
 - 引擎的工作线程退出后进程可能还在。`deploy/demo.yaml` 的存活检查读 Aeron 每秒写的心跳，停了就重启引擎。
-- `strategy-engine` 没有持久卷，Pod 重建后均线从头算，`strategy-tailer` 也要跟着重启，否则会漏掉一段引擎的 span。
+- `strategy-engine` 没有持久卷，Pod 重建后均线从头算。`strategy-tailer` 会发现日志换了，自己从头开始。
 
 同时冻结全部引擎超过 10 秒，Aeron 会终止它们，由 Kubernetes 重启。引擎和 MySQL 都有持久卷，重启后订单簿和成交号会接着用。
 
@@ -101,8 +101,11 @@ export APM_DEMO=/path/to/apm-demo
 
 `deploy/demo.yaml` 里的 `SW_PLUGIN_BUSINESS_DETAIL_PACKAGES: com.example.apm` 让两个业务服务把每次请求经过的类、方法、语句、每个判断的结果和变量的值写进 span 的 `classes`、`detail` 标签，不改业务代码。格式和限制见 apm-demo 的 `tracing/README.md`。
 
+两个引擎的 span 上也有这些标签，还有引擎的回报 `reply`。引擎进程没有任何改动：由 `matching-tailer`、`strategy-tailer` 用同一份引擎代码重放日志得到（`TAILER_REPLAY_ENGINE`）。**升级引擎时要同时更新 `demo/trace-tailer` 镜像**，否则显示的是旧代码的执行过程。
+
 ```bash
-./scripts/test-details.py            # 发真实请求，核对每种走法都如实记录；加 --show 打印全文
+./scripts/test-details.py            # 发真实请求，核对每种走法都如实记录，引擎重放的回报与真实的一致；加 --show 打印全文
+./scripts/test-replay.py             # 旁路程序停机、OAP 卡住、引擎日志被清空之后，重放仍然正确
 ```
 
 有没有漏记，用 JaCoCo 作对照。它认定执行过的每条语句、每个判断的真和假，trace 里都要找得到：
@@ -188,7 +191,7 @@ curl -s localhost:8083 | jq .differences      # 当前的差异；同时写在 r
 ## 用 apm-demo 的完整业务验收
 
 部署的是 apm-demo 的全部服务（3 节点撮合集群、策略引擎、策略网关），Java 服务用它自研的 agent 插件 `value-log-plugin`，
-两个引擎由 `trace-tailer` 旁路生成 span。
+两个引擎由 `trace-tailer` 旁路生成 span 和执行过程。
 
 ```bash
 ./scripts/verify-apm.py browser    # 或 apisix

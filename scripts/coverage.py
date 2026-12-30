@@ -115,12 +115,6 @@ def wait(services):
         run("kubectl", "-n", NAMESPACE, "rollout", "status", SERVICES[service], "--timeout=300s")
 
 
-def restart_tailer(services):
-    """策略引擎没有持久卷，换了 Pod 日志就从头开始。旁路程序不会发现，会一直等日志超过它上次读到的位置，期间没有引擎的 span。"""
-    if "strategy-engine" in services:
-        kubectl("rollout", "restart", "deployment/strategy-tailer")
-
-
 def config_map(name, files):
     config = kubectl("create", "configmap", name, *(f"--from-file={k}={v}" for k, v in files.items()),
                      "--dry-run=client", "-o", "json")
@@ -153,7 +147,6 @@ def on(services, inject):
                                         "env": [{"name": "JAVA_TOOL_OPTIONS", "value": options}]}],
                         "volumes": volumes})
     wait(services)
-    restart_tailer(services)
 
 
 def off(services):
@@ -169,7 +162,6 @@ def off(services):
                 "volumeMounts": [{"mountPath": p, "$patch": "delete"} for p in paths]}],
             "volumes": [{"name": n, "$patch": "delete"} for n in volumes]})
     wait(services)
-    restart_tailer(services)
     if set(services) == set(SERVICES):
         kubectl("delete", "configmap", "jacoco", "byteman", "--ignore-not-found")
 

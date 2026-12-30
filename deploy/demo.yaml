@@ -290,6 +290,11 @@ spec:
         - { name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }
 ---
 # ---------- 旁路读取引擎的 Raft 日志并生成 span，每个集群一个 ----------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: matching-tailer, namespace: demo }
+spec: { storageClassName: demo-local, accessModes: [ReadWriteOnce], resources: { requests: { storage: 100Mi } } }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: matching-tailer, namespace: demo }
@@ -306,12 +311,16 @@ spec:
           imagePullPolicy: Never
           env:
             - { name: TAILER_SERVICE, value: matching-engine }
+            # 用引擎的代码重放日志，把执行过程写进 span。镜像里的引擎代码要与运行的引擎是同一个版本
+            - { name: TAILER_REPLAY_ENGINE, value: com.example.apm.matching.MatchingEngine }
+            - { name: TAILER_CHECKPOINT, value: /data/checkpoint }
             - { name: CLUSTER_HOSTS, value: "matching-0.matching.demo.svc.cluster.local,matching-1.matching.demo.svc.cluster.local,matching-2.matching.demo.svc.cluster.local" }
             - { name: OAP_ADDRESS, value: "http://skywalking-oap.skywalking:12800" }
-            # 演示环境的 SkyWalking 数据重启就清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
-            - { name: TAILER_START, value: earliest }
-          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
-      volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }, { name: data, mountPath: /data }]
+      volumes:
+        - { name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }
+        # 只存断点。没有它的话，重建后会漏掉停机期间的 span
+        - { name: data, persistentVolumeClaim: { claimName: matching-tailer } }
 ---
 # 对账：以撮合引擎的日志为准核对 MySQL 和 Kafka，并补上缺的。REPAIR 改成 false 就只报告差异
 apiVersion: apps/v1
@@ -344,6 +353,11 @@ kind: Service
 metadata: { name: reconciler, namespace: demo }
 spec: { selector: { app: reconciler }, ports: [{ port: 8083 }] }
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: strategy-tailer, namespace: demo }
+spec: { storageClassName: demo-local, accessModes: [ReadWriteOnce], resources: { requests: { storage: 100Mi } } }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: strategy-tailer, namespace: demo }
@@ -360,12 +374,16 @@ spec:
           imagePullPolicy: Never
           env:
             - { name: TAILER_SERVICE, value: strategy-engine }
+            # 用引擎的代码重放日志，把执行过程写进 span。镜像里的引擎代码要与运行的引擎是同一个版本
+            - { name: TAILER_REPLAY_ENGINE, value: com.example.apm.strategy.StrategyEngine }
+            - { name: TAILER_CHECKPOINT, value: /data/checkpoint }
             - { name: CLUSTER_HOSTS, value: "strategy-0.strategy.demo.svc.cluster.local" }
             - { name: OAP_ADDRESS, value: "http://skywalking-oap.skywalking:12800" }
-            # 演示环境的 SkyWalking 数据重启就清空，所以从头读。生产上用默认的 latest，并把断点文件放在持久卷里
-            - { name: TAILER_START, value: earliest }
-          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
-      volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }]
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }, { name: data, mountPath: /data }]
+      volumes:
+        - { name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }
+        # 只存断点。没有它的话，重建后会漏掉停机期间的 span
+        - { name: data, persistentVolumeClaim: { claimName: strategy-tailer } }
 ---
 apiVersion: v1
 kind: ConfigMap

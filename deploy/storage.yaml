@@ -55,3 +55,25 @@ spec:
   storageClassName: demo-local
   accessModes: [ReadWriteOnce]
   resources: { requests: { storage: 5Gi } }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: demo-matching-tailer }
+spec:
+  storageClassName: demo-local
+  capacity: { storage: 100Mi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef: { namespace: demo, name: matching-tailer }
+  hostPath: { path: /var/lib/demo-data/matching-tailer, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: demo-strategy-tailer }
+spec:
+  storageClassName: demo-local
+  capacity: { storage: 100Mi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef: { namespace: demo, name: strategy-tailer }
+  hostPath: { path: /var/lib/demo-data/strategy-tailer, type: DirectoryOrCreate }
