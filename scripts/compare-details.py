@@ -170,7 +170,10 @@ def outcomes_of(statement, verdicts):
                     raise ValueError
         return outcomes
     except (TypeError, ValueError, StopIteration):
-        # 不是单纯的条件，如 for 和三元运算：按先后次序区分
+        if " ? " in statement:
+            # 三元运算后面判断的是哪个条件，取决于前面的结果
+            return {(sequence[:i], v) for sequence in verdicts for i, v in enumerate(sequence)}
+        # 不是单纯的条件，如 for：按先后次序区分
         return {(i, v) for sequence in verdicts for i, v in enumerate(sequence)}
 
 
