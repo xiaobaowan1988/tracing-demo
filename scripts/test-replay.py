@@ -102,7 +102,7 @@ def test_log_replaced():
     t.check("策略收到了成交", bool(t.tick(trade, 120)), True)
     t.check("从新日志的开头重放，回报与真实的一致", replayed([trace], d.STRATEGY), ([1], []))
     text = " ".join(detail for detail, _ in d.details(trace, d.STRATEGY))
-    t.check("新引擎的状态是空的", (f"→ ema = {price}\n" in text, "deviation = 0" in text), (True, True))
+    t.check("新引擎的状态是空的", (f"→ ema = {price} " in text, "deviation = 0" in text), (True, True))
     t.check("旁路程序发现了", "was replaced" in tailer_log("strategy"), True)
 
 
