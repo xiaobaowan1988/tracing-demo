@@ -105,6 +105,8 @@ export APM_DEMO=/path/to/apm-demo
 
 ```bash
 ./scripts/test-details.py            # 发真实请求，核对每种走法都如实记录，引擎重放的回报与真实的一致；加 --show 打印全文
+./scripts/test-rules.py              # 用真实订单核对 span 的 rules 标签：用到哪些业务规则、每一步的数和结论，与接口返回的一致
+./scripts/test-rules.py --triggered $START   # 统计这段时间哪些规则、哪种结论从来没有出现过
 ./scripts/test-replay.py             # 旁路程序停机、OAP 卡住、引擎日志被清空之后，重放仍然正确
 ```
 

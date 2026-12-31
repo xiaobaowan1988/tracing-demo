@@ -111,7 +111,7 @@ def parse(detail, seen):
             while owners and owners[-1][0] >= indent:
                 owners.pop()
             if owners:
-                verdict = re.search(r"   → (?:依次判断：)?([是否](?:、[是否])*)$", line)
+                verdict = re.search(r"   → (?:依次判断：)?([是否](?:、[是否])*)(?:   （.*）)?$", line)
                 seen[owners[-1][1], int(step[2])].add(verdict[1].replace("、", "") if verdict else "")
         else:
             while owners and owners[-1][0] >= indent:
