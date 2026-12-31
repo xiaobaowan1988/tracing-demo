@@ -168,7 +168,7 @@ def triggered(start, end):
                 if rule:
                     wanted[rule] = {}
             elif rule and result:
-                text = re.sub(r"\\\{[^{}]+\\\}", ".*", re.escape(result[2]))
+                text = re.sub(r"\\\{[^{}]+\\\}", "(.*)", re.escape(result[2]))
                 wanted[rule][result[1]] = (re.compile(text, re.S), result[2])
     ids = {s["name"]: s["id"] for s in d.compare.query(d.compare.SERVICE)["services"]}
     for service in d.compare.SERVICES:
@@ -179,12 +179,17 @@ def triggered(start, end):
             if tag["key"] == "rules":
                 for line in tag["value"].splitlines():
                     parts = line.split(" ", 2)
-                    if len(parts) < 3 or parts[1] not in wanted or "?" in line.replace("?)", ""):
+                    if len(parts) < 3 or parts[1] not in wanted:
                         unknown.append(line)
                         continue
                     rule, text = parts[1], line.split("：", 1)[1]
                     count[rule] = count.get(rule, 0) + 1
-                    seen |= {(rule, k) for k, (regex, _) in wanted[rule].items() if regex.fullmatch(text)}
+                    found = {k: match for k, (regex, _) in wanted[rule].items() if (match := regex.fullmatch(text))}
+                    seen |= {(rule, k) for k in found}
+                    # 取不到值时插件写成问号
+                    if not found and text != "没有完成，抛出了异常" and "走法与上面的相同" not in text and not text.endswith("...") \
+                            or any("?" in match.groups() for match in found.values()):
+                        unknown.append(line)
     total = sum(len(results) for results in wanted.values())
     print(f"{len(d.compare.SPANS)} 个 span，规则和动作共 {len(wanted)} 个、{total} 种结论，出现过 {len(count)} 个、{len(seen)} 种")
     print("\n从来没有出现过：")
@@ -198,7 +203,7 @@ def triggered(start, end):
 
 
 def main():
-    t.APM = t.load_apm_verify()
+    t.APM = d.compare.t.APM = t.load_apm_verify()
     if "--triggered" in sys.argv:
         times = [int(a) for a in sys.argv[sys.argv.index("--triggered") + 1:]]
         return triggered(times[0], times[1] if len(times) > 1 else int(time.time()))
