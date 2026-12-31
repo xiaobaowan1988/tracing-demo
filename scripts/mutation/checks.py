@@ -73,7 +73,8 @@ def tick(trade_id):
 
 
 def log(app, kind="deploy"):
-    return t.kubectl("logs", f"{kind}/{app}", "--tail=4000")
+    # 要全部：一次报错的堆栈就有上百行，只取末尾会漏掉前面的，也没法比较前后的次数
+    return t.kubectl("logs", f"{kind}/{app}")
 
 
 def send(*messages):
@@ -741,4 +742,5 @@ def retry_intervals():
 def gives_up_after_five_minutes():
     restart_app("strategy-gateway")     # 清掉之前的日志
     times = retries(lambda _, gave_up: gave_up, 345)
-    same("约 5 分钟后放弃", 270 < times[-1] - times[0] < 335, True)
+    lasted = round(times[-1] - times[0])
+    same(f"约 5 分钟后放弃（持续了 {lasted} 秒）", 270 < lasted < 335, True)
