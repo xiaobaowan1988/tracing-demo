@@ -184,7 +184,7 @@ def strategy_engine():
     price = ema + 2 * average.threshold()
     loud = e.trade(price, 2, trace=(trace := new_trace()))
     expect("策略：涨过 1%，触发卖出", trace, STRATEGY,
-           [f"→ price = {price}\n", f"→ ema = {ema}\n", f"→ deviation = {price - ema}\n", "→ triggered = true   → 依次判断：是、是",
+           [f"→ price = {price}\n", f"→ ema = {ema} ", f"→ deviation = {price - ema}\n", "→ triggered = true   → 依次判断：是、是",
             "→ qty = 2   → 是", "deviation > 0 ? Side.SELL : Side.BUY", "→ 是", "side=SELL"])
     t.check("  策略真的下了单", e.strategy_order(loud, 30), [("SELL", str(price), "2", "STRATEGY")])
     e.settle()
@@ -194,7 +194,7 @@ def strategy_engine():
     price = ema - 2 * average.threshold()
     down = e.trade(price, 3, trace=(trace := new_trace()))
     expect("策略：跌过 1%，触发买入", trace, STRATEGY,
-           [f"→ ema = {ema}\n", f"→ deviation = {price - ema}\n", "→ triggered = true", "→ qty = 3   → 是", "side=BUY"])
+           [f"→ ema = {ema} ", f"→ deviation = {price - ema}\n", "→ triggered = true", "→ qty = 3   → 是", "side=BUY"])
     t.check("  策略真的下了单", e.strategy_order(down, 30), [("BUY", str(price), "3", "STRATEGY")])
     e.settle()
     e.cancel_out(down)
