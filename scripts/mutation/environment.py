@@ -100,13 +100,11 @@ def manifest():
 
 
 def up():
-    dirty = [name for name in APPS if os.path.isdir(f"{SHARED}/{name}/classes") and os.listdir(f"{SHARED}/{name}/classes")]
+    if glob.glob(f"{SHARED}/*/classes/*"):
+        # 换过类的旧环境。不能只重启引擎：它的成交号会从头开始，与数据库里的重复
+        down()
     for name in APPS:
         os.makedirs(f"{SHARED}/{name}/classes", exist_ok=True)
-        # 目录已经挂载在运行的 Pod 里，只能删里面的文件
-        for path in glob.glob(f"{SHARED}/{name}/**/*", recursive=True):
-            if os.path.isfile(path):
-                os.remove(path)
     os.makedirs(f"{SHARED}/lib", exist_ok=True)
     build = os.path.join(coverage.WORK, "swap")
     os.makedirs(build, exist_ok=True)
@@ -127,8 +125,6 @@ def up():
                       [("sts", "matching"), ("sts", "strategy")]:
         run("kubectl", "-n", NAMESPACE, "rollout", "status", f"{kind}/{name}", "--timeout=400s")
     t.BASE = f"http://{t.cluster_ip(NAMESPACE, 'order-service')}:8081/api/orders"
-    for name in dirty:
-        restart_app(name)
     connect()
 
 
