@@ -126,13 +126,26 @@ def up():
     for kind, name in [("deploy", n) for n in ("mysql", "redis", "kafka", "mongo", "order-service", "strategy-gateway")] + \
                       [("sts", "matching"), ("sts", "strategy")]:
         run("kubectl", "-n", NAMESPACE, "rollout", "status", f"{kind}/{name}", "--timeout=400s")
+    t.BASE = f"http://{t.cluster_ip(NAMESPACE, 'order-service')}:8081/api/orders"
     for name in dirty:
         restart_app(name)
     connect()
 
 
+def reachable():
+    """新的 Pod 就绪以后，Service 的转发规则还要一会儿才更新。"""
+    deadline = time.time() + 60
+    while True:
+        try:
+            return t.http("GET", "/0")
+        except OSError:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.3)
+
+
 def connect():
-    t.BASE = f"http://{t.cluster_ip(NAMESPACE, 'order-service')}:8081/api/orders"
+    reachable()
     deadline = time.time() + 90
     while t.http("POST", body=t.request("BUY", 1, 1))[0] != 200:
         if time.time() > deadline:
@@ -223,6 +236,8 @@ def restart_app(app):
     run("kubectl", "-n", NAMESPACE, "delete", "pod", "-l", f"app={app}", "--wait=true")
     kind = "sts" if app in ("matching", "strategy") else "deploy"
     run("kubectl", "-n", NAMESPACE, "rollout", "status", f"{kind}/{app}", "--timeout=120s")
+    if app == "order-service":
+        reachable()
 
 
 # ---------- 故障 ----------

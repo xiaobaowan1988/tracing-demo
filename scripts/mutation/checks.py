@@ -205,12 +205,15 @@ def ignores_unknown_messages():
 OFFER = "CLASS io.aeron.cluster.service.ContainerClientSession\nMETHOD offer(org.agrona.DirectBuffer, int, int)\nAT ENTRY"
 
 
-@rule("C22", (AUTO, "true"), (AUTO, "false", "多发的回报没有人在等，被 C15 丢弃"),
-      ("EGRESS_ATTEMPTS = 100", "EGRESS_ATTEMPTS = 40"), ("EGRESS_ATTEMPTS = 100", "EGRESS_ATTEMPTS = 100000"))
+@rule("C22", AUTO, ("EGRESS_ATTEMPTS = 100", "EGRESS_ATTEMPTS = 40"), ("EGRESS_ATTEMPTS = 100", "EGRESS_ATTEMPTS = 100000"))
 def gives_up_sending_after_100_attempts():
-    for failing, expected in ((60, 200), (100, 504)):
+    dropped = lambda: log("matching", "sts").count("dropped")
+    for failing, expected, given_up in ((60, 200, 0), (100, 504, 1)):
+        before = dropped()
         with injected("matching", OFFER, "RETURN -2L", f'incrementCounter("{uuid.uuid4()}") <= {failing}'):
             same(f"连续失败 {failing} 次", t.http("POST", body=t.request("BUY", 1))[0], expected)
+        time.sleep(0.5)
+        same(f"连续失败 {failing} 次，记录放弃", dropped() - before, given_up)
     same("之后的请求正常", t.http("POST", body=t.request("BUY", 1))[0], 200)
 
 
@@ -362,6 +365,10 @@ def duplicate_is_rejected():
     same("第一次", post(body)[0], 200)
     status, result = post(body)
     same("第二次", (status, result.get("detail"), len(saved(body["clientOrderId"]))), (400, "duplicate clientOrderId", 1))
+    # 数据库里的唯一索引也会拦（O30），把它排除掉，单看 Redis 这一道
+    t.sql(f"UPDATE orders SET client_order_id = '{uuid.uuid4()}' WHERE client_order_id = '{body['clientOrderId']}'")
+    status, result = post(body)
+    same("只有 Redis 里有记录", (status, result.get("detail")), (400, "duplicate clientOrderId"))
     seconds = int(redis("TTL", "order:client-id:" + body["clientOrderId"]))
     same("记录保留 24 小时", 24 * 3600 - 60 < seconds <= 24 * 3600, True)
 
@@ -606,7 +613,7 @@ def message_of(trade_id):
 @rule("G6", ('increment("strategy:signals:" + symbol)', 'increment("strategy:signals:" + symbol, 2)'),
       ('redis.opsForValue().increment("strategy:signals:" + symbol);', ";"))
 @rule("G8", ("orders.post().uri(", 'tradeId > 0 ? "" : orders.post().uri('))
-@rule("G9", AUTO)
+@rule("G9", (AUTO, "true"))
 @rule("G10", ('|| e.getStatusCode() == HttpStatus.BAD_REQUEST && body.contains("duplicate clientOrderId")', ""))
 def signal_becomes_one_order():
     count = lambda: int(redis("GET", f"strategy:signals:{SYMBOL}") or 0)
@@ -661,7 +668,7 @@ def signal(price_of=lambda ema: ema.value + 2 * ema.threshold()):
     return {"tradeId": int(time.time() * 1000), "symbol": SYMBOL, "price": price_of(ema), "qty": 1, "source": "USER"}
 
 
-@rule("G9", ("throw e;", 'LOG.warn("ignored");'))
+@rule("G9", (AUTO, "false"), ("throw e;", 'LOG.warn("ignored");'))
 def failed_placement_is_retried():
     message = signal()
     with t.orders_table_missing():
@@ -673,11 +680,10 @@ def failed_placement_is_retried():
 @rule("G10", ('e.getStatusCode() == HttpStatus.GATEWAY_TIMEOUT && body.contains("\\"orderId\\"")', "false"))
 def unconfirmed_placement_is_accepted():
     message = signal()
-    with frozen("matching"):
-        send(message)
-        time.sleep(7)
     line = f"signal from trade {message['tradeId']} was already accepted: "
-    until("结果未确认也算已接受", lambda: [x.split(line)[1].count('"orderId"') for x in log("strategy-gateway").splitlines() if line in x], [1], 12)
+    with injected("order-service", *SEND):      # 订单落库了，但一直送不到撮合引擎
+        send(message)
+        until("结果未确认也算已接受", lambda: [x.split(line)[1].count('"orderId"') for x in log("strategy-gateway").splitlines() if line in x], [1], 20)
 
 
 @rule("G10", ('&& body.contains("duplicate clientOrderId")', ""))

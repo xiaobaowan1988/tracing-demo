@@ -97,6 +97,9 @@ def attempt(check):
         check()
     except AssertionError as failure:
         return " ".join(str(failure).split())
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as failure:
+        # 返回的内容缺了东西，核对没法继续。连不上、命令失败不在这里，那是环境的问题
+        return f"返回的内容不对（{type(failure).__name__}: {failure}）"
     return ""
 
 
