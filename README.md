@@ -109,6 +109,7 @@ export APM_DEMO=/path/to/apm-demo
 ./scripts/test-rules.py --triggered $START   # 统计这段时间哪些规则、哪种结论从来没有出现过
 ./scripts/verify-rules.py            # 自动验证业务规则写得对不对，不用人确认：真实下单核对，再逐处改坏代码，核对必须失败。在单独的命名空间里跑
 ./scripts/verify-rules.py --changed  # 只验证规则或代码改过的。结果写进 apm-demo 的 tracing/business-rules.verified
+./scripts/verify-pseudocode.py --mutate  # apm-demo 的 pseudocode/：伪代码写的 order-service 与 Java 版是否一样，再逐处改坏两边，比对必须失败
 ./scripts/test-replay.py             # 旁路程序停机、OAP 卡住、引擎日志被清空之后，重放仍然正确
 ```
 
